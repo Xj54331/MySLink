@@ -88,6 +88,9 @@ data class DidlResult(
     val numberReturned: Int = 0,
     val totalMatches: Int = 0,
     val updateId: String = "",
+    /** 读取过程中是否发生过失败（区别于「目录本来就是空的」）。 */
+    val failed: Boolean = false,
+    val error: String? = null,
 ) {
     val containers: List<DlnaItem> get() = items.filter { it.isContainer }
     val files: List<DlnaItem> get() = items.filter { !it.isContainer }

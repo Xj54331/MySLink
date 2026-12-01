@@ -32,6 +32,8 @@ import java.io.FileOutputStream
 class PreviewLoader(
     private val repo: DeviceRepository,
     cacheRoot: File,
+    /** 相机身份：换机 / 换卡后同一文件名的缓存不得互相命中。 */
+    private val deviceKey: () -> String = { "" },
 ) {
 
     private val mem = object : LruCache<String, Bitmap>(32 * 1024 * 1024) {
@@ -113,7 +115,7 @@ class PreviewLoader(
     }
 
     private fun key(item: DlnaItem): String =
-        Integer.toHexString((item.title + "|" + item.originalSize).hashCode())
+        Integer.toHexString((deviceKey() + "#" + item.title + "|" + item.originalSize).hashCode())
 
     private suspend fun decodeStream(url: String, maxPx: Int): Bitmap? {
         val bytes = repo.openStream(url)?.use { it.readBytes() } ?: return null

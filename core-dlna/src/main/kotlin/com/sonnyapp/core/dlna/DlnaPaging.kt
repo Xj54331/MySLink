@@ -41,9 +41,17 @@ object DlnaPaging {
         var startIndex = 0
         var totalMatches = 0
         var pages = 0
+        var failed = false
+        var error: String? = null
         while (pages < maxPages) {
             val page = fetch(startIndex, requestCount)
             pages++
+            if (page.failed) {
+                // 单页失败：保留已取到的部分，交给上层显示「部分照片尚未读取」
+                failed = true
+                error = page.error
+                break
+            }
             if (page.totalMatches > 0) totalMatches = page.totalMatches
             items.addAll(page.items)
 
@@ -57,6 +65,8 @@ object DlnaPaging {
             items = items,
             numberReturned = items.size,
             totalMatches = if (totalMatches > 0) totalMatches else items.size,
+            failed = failed,
+            error = error,
         )
     }
 }

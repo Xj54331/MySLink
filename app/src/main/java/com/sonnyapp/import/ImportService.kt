@@ -73,9 +73,10 @@ class ImportService : Service() {
 
                 val allFinished = tasks.all { it.isFinished }
                 if (allFinished) {
+                    val label = manager.latestBatch()?.containerLabel
                     val text = "完成 $doneCount" +
-                        (if (failedCount > 0) " · 失败 $failedCount" else "") +
-                        " · 已写入系统相册"
+                        (if (failedCount > 0) " · 未完成 $failedCount" else "") +
+                        (if (label != null) " · 保存在 $label" else "")
                     notify(buildNotification(text, if (totalBytes > 0) 100 else 0, 100, silent = true))
                     // 完成后停留 3 秒再退，让用户看清结果
                     if (now - startedAt > 3000 || failedCount == 0) {

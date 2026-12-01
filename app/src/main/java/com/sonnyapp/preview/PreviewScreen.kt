@@ -112,8 +112,8 @@ fun PreviewScreen(
                 Text(
                     when {
                         item == null -> ""
-                        item.isRaw -> "RAW · 仅转码预览"
-                        else -> "JPEG 原图可下载"
+                        item.isRaw -> "RAW · 仅 JPEG 预览"
+                        else -> "JPEG 原图"
                     },
                     color = TextLo, fontSize = 10.sp,
                 )
@@ -225,11 +225,10 @@ private fun PreviewPage(
                     )
                     Text(
                         buildString {
-                            append(if (item.downloadIsOriginal) "原图 " else "转码预览 ")
-                            append(DeviceViewModel.humanSize(
-                                if (item.originalSize > 0) item.originalSize
-                                else item.resources.firstOrNull { it.isPreviewLarge }?.sizeBytes ?: 0L,
-                            ))
+                            append(if (item.downloadIsOriginal) "原图 · " else "JPEG 预览 · ")
+                            val bytes = if (item.originalSize > 0) item.originalSize
+                            else item.resources.firstOrNull { it.isPreviewLarge }?.sizeBytes ?: 0L
+                            append(if (bytes > 0) DeviceViewModel.humanSize(bytes) else "大小未知")
                         },
                         color = TextLo, fontSize = 10.sp,
                         fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
@@ -237,7 +236,7 @@ private fun PreviewPage(
                 }
                 if (fullFile == null && !item.isRaw && !fullLoading) {
                     Text(
-                        "加载原图查看细节",
+                        "查看原图",
                         color = Accent, fontSize = 11.sp,
                         modifier = Modifier
                             .clip(RoundedCornerShape(50))
@@ -283,7 +282,7 @@ private fun PreviewPage(
                         shape = RoundedCornerShape(14.dp),
                         modifier = Modifier.fillMaxWidth().height(50.dp),
                     ) {
-                        Text("✓ 已在相册", color = Accent, fontSize = 14.sp)
+                        Text("✓ 已导入", color = Accent, fontSize = 14.sp)
                     }
                 }
                 else -> {
@@ -293,7 +292,7 @@ private fun PreviewPage(
                         modifier = Modifier.fillMaxWidth().height(50.dp),
                     ) {
                         Text(
-                            if (item.isRaw) "下载转码预览" else "下载原图",
+                            if (item.isRaw) "导入 JPEG 预览" else "导入原图",
                             color = Color(0xFF171204), fontSize = 14.sp,
                             fontWeight = FontWeight.Medium,
                         )

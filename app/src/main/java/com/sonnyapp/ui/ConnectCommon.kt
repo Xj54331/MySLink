@@ -1,107 +1,160 @@
 package com.sonnyapp.ui
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
-import com.sonnyapp.camera.WifiState
-import com.sonnyapp.theme.Accent
+import com.sonnyapp.device.DeviceViewModel
+import com.sonnyapp.theme.ErrorRed
+import com.sonnyapp.theme.Ink0
 import com.sonnyapp.theme.Ink1
+import com.sonnyapp.theme.SonnyType
 import com.sonnyapp.theme.TextHi
 import com.sonnyapp.theme.TextLo
-import com.sonnyapp.theme.WarnAmber
-
-/** 检测成功用的绿色。 */
-val OkGreen = Color(0xFF4ADE80)
+import com.sonnyapp.theme.TextMid
 
 /**
- * 两个连接页共用的 Wi-Fi 区。
+ * 连接帮助：手动 SSID / 密码、按地址直连、诊断日志。
  *
- * 设计要点：
- *  1. **先判断当前 Wi-Fi 是否为相机**，若是则只显示「连接相机」，无需两次操作
- *  2. **仅一个主按钮**，尺寸统一 54dp / 16sp，保证视觉一致
- *  3. 不是相机时才给「打开系统 Wi-Fi 设置」，并用一行小字提供「重试」
+ * 这些是「救援入口」，不该占着首屏 —— 主界面只留当前动作与原因。
  */
 @Composable
-fun WifiConnectSection(
-    wifi: WifiState,
-    busy: Boolean,
-    onOpenSettings: () -> Unit,
-    onConnect: () -> Unit,
-    onRetry: () -> Unit,
-) {
-    Column(Modifier.fillMaxWidth()) {
+fun ConnectHelpSheet(vm: DeviceViewModel, onClose: () -> Unit) {
+    var ssid by remember { mutableStateOf(vm.savedSsid) }
+    var pass by remember { mutableStateOf(vm.savedPass) }
+    var addr by remember { mutableStateOf("") }
+    var logOpen by remember { mutableStateOf(false) }
 
-        // ——— 状态卡 ———
-        Column(
-            Modifier.fillMaxWidth()
-                .clip(RoundedCornerShape(12.dp))
-                .background(Ink1)
-                .padding(horizontal = 14.dp, vertical = 12.dp),
+    BackHandler { onClose() }
+
+    Column(
+        Modifier.fillMaxSize().background(Ink0).safeDrawingPadding()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 16.dp),
+    ) {
+        Row(
+            Modifier.fillMaxWidth().padding(vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
-                wifi.ssid?.let { "当前 Wi-Fi：" + it }
-                    ?: if (wifi.connected) "已连接 Wi-Fi（系统未提供名称）" else "未连接 Wi-Fi",
-                color = TextHi,
-                fontSize = 13.sp,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
+                "关闭",
+                style = SonnyType.body, color = TextMid,
+                modifier = Modifier.clip(RoundedCornerShape(10.dp))
+                    .clickable { onClose() }
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
             )
-            Spacer(Modifier.height(5.dp))
-            Text(
-                when {
-                    wifi.looksLikeCamera -> "✓ 检测到相机热点"
-                    wifi.connected -> "✗ 这不是相机热点"
-                    else -> "请先连接相机的热点"
-                },
-                color = if (wifi.looksLikeCamera) OkGreen else WarnAmber,
-                fontSize = 11.sp,
-            )
+            Spacer(Modifier.size(8.dp))
+            Text("连接帮助", style = SonnyType.sectionTitle, color = TextHi)
         }
 
-        Spacer(Modifier.height(14.dp))
+        Text(
+            "相机热点一般不需要在这里手动输入 —— 先在系统设置里连好，再回相机页检测即可。",
+            style = SonnyType.aux, color = TextLo,
+        )
 
-        // ——— 唯一的主按钮（尺寸/字号统一） ———
+        Spacer(Modifier.height(20.dp))
+        Text("用 SSID / 密码连接", style = SonnyType.body, color = TextHi)
+        Spacer(Modifier.height(8.dp))
+        OutlinedTextField(
+            value = ssid,
+            onValueChange = { ssid = it },
+            label = { Text("相机 SSID", style = SonnyType.meta) },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        Spacer(Modifier.height(8.dp))
+        OutlinedTextField(
+            value = pass,
+            onValueChange = { pass = it },
+            label = { Text("密码", style = SonnyType.meta) },
+            singleLine = true,
+            visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
+            keyboardOptions = KeyboardOptions(
+                keyboardType = KeyboardType.Password,
+                imeAction = ImeAction.Done,
+            ),
+            modifier = Modifier.fillMaxWidth(),
+        )
+        Spacer(Modifier.height(8.dp))
         Button(
-            onClick = { if (wifi.looksLikeCamera) onConnect() else onOpenSettings() },
-            enabled = !busy,
-            shape = RoundedCornerShape(14.dp),
-            modifier = Modifier.fillMaxWidth().height(54.dp),
+            onClick = { vm.connect(ssid.trim(), pass.trim()) },
+            enabled = ssid.isNotBlank(),
+            shape = RoundedCornerShape(12.dp),
+            modifier = Modifier.fillMaxWidth().height(48.dp),
+        ) { Text("用 SSID / 密码连接", style = SonnyType.body) }
+
+        Spacer(Modifier.height(20.dp))
+        Text("按设备描述地址直连", style = SonnyType.body, color = TextHi)
+        Spacer(Modifier.height(4.dp))
+        Text(
+            "组播被屏蔽时用这条：地址形如 http://192.168.122.1:64321/dd.xml",
+            style = SonnyType.meta, color = TextLo,
+        )
+        Spacer(Modifier.height(8.dp))
+        OutlinedTextField(
+            value = addr,
+            onValueChange = { addr = it },
+            label = { Text("设备描述 URL", style = SonnyType.meta) },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        Spacer(Modifier.height(8.dp))
+        Button(
+            onClick = { vm.connectManual(addr.trim()) },
+            enabled = addr.isNotBlank(),
+            shape = RoundedCornerShape(12.dp),
+            modifier = Modifier.fillMaxWidth().height(48.dp),
+        ) { Text("按地址直连", style = SonnyType.body) }
+
+        Spacer(Modifier.height(20.dp))
+        Column(
+            Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(Ink1)
+                .clickable { logOpen = true }
+                .padding(16.dp),
         ) {
+            Text("诊断日志", style = SonnyType.body, color = TextHi)
+            Spacer(Modifier.height(4.dp))
             Text(
-                when {
-                    busy -> "连接中…"
-                    wifi.looksLikeCamera -> "连接相机"
-                    else -> "打开系统 Wi-Fi 设置"
-                },
-                fontSize = 16.sp,
+                "连接过程、Wi-Fi 状态、缓存统计 —— 排查「连不上 / 传不了」时一键复制",
+                style = SonnyType.meta, color = TextLo,
             )
         }
 
-        // 不是相机时，额外给一个「重新检测」入口
-        if (!wifi.looksLikeCamera) {
-            Spacer(Modifier.height(10.dp))
-            SecondaryButton("已在系统设置里连好相机热点 · 点此重新检测") { onRetry() }
-            Spacer(Modifier.height(10.dp))
-            Text(
-                "相机的热点名形如 DIRECT-xxxx:CameraModel。\n" +
-                    "系统会提示「无法访问互联网」—— 这是正常的，相机热点本来就不提供上网。",
-                color = TextLo,
-                fontSize = 10.sp,
-            )
-        }
+        Spacer(Modifier.height(16.dp))
+        Text(
+            vm.status.value,
+            style = SonnyType.meta, color = ErrorRed,
+        )
+        Spacer(Modifier.height(24.dp))
+    }
+
+    if (logOpen) {
+        LogPanel(vm.buildDiag()) { logOpen = false }
     }
 }

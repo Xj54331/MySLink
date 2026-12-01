@@ -29,5 +29,21 @@ object Dates {
         return "${p[0]}年${m}月${d}日"
     }
 
+    /** 导入时间：今天 14:32 / 昨天 09:05 / 3月2日 14:32。 */
+    fun prettyTime(millis: Long): String {
+        if (millis <= 0) return ""
+        val now = System.currentTimeMillis()
+        val today = dayKey(now)
+        val day = dayKey(millis)
+        val hm = TIME_FMT.format(Date(millis))
+        return when (day) {
+            today -> "今天 $hm"
+            dayKey(now - 24L * 3600 * 1000) -> "昨天 $hm"
+            else -> "${MONTH_DAY_FMT.format(Date(millis))} $hm"
+        }
+    }
+
     private val DAY_FMT = SimpleDateFormat("yyyy-MM-dd", Locale.US)
+    private val TIME_FMT = SimpleDateFormat("HH:mm", Locale.US)
+    private val MONTH_DAY_FMT = SimpleDateFormat("M月d日", Locale.CHINA)
 }

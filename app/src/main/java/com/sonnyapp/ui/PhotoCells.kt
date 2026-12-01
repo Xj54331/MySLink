@@ -12,7 +12,11 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Text
+import androidx.compose.ui.Alignment
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -21,6 +25,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -28,11 +33,15 @@ import androidx.compose.ui.unit.dp
 import com.sonnyapp.theme.Accent
 import com.sonnyapp.theme.Ink2
 import com.sonnyapp.theme.Ink3
+import com.sonnyapp.theme.SonnyType
+import com.sonnyapp.theme.TextMid
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
 /**
- * 网格单元格框架：设备页与相册页共用同一套外观（12dp 圆角、选中描边）。
+ * 网格单元格框架：设备页与已导入页共用同一套外观。
+ *
+ * 圆角 6dp、缝隙 3–4dp —— 把屏幕空间还给照片，装饰性边框只在选中时出现。
  */
 @Composable
 fun CellFrame(
@@ -44,12 +53,12 @@ fun CellFrame(
     Box(
         modifier
             .aspectRatio(1f)
-            .clip(RoundedCornerShape(12.dp))
+            .clip(RoundedCornerShape(6.dp))
             .background(Ink2)
             .border(
-                if (selected) 2.dp else 1.dp,
-                if (selected) Accent else Ink3,
-                RoundedCornerShape(12.dp),
+                if (selected) 2.dp else 0.dp,
+                if (selected) Accent else Color.Transparent,
+                RoundedCornerShape(6.dp),
             )
             .clickable(onClick = onClick),
         content = content,
@@ -57,21 +66,29 @@ fun CellFrame(
 }
 
 /**
- * 相册缩略图：从 MediaStore content uri 解码。
+ * 相册缩略图：从 MediaStore / SAF 的 content uri 解码。
  *
  * 与设备页同款策略：先探尺寸再 inSampleSize 降采样 + RGB_565；
- * 内存 LRU 16MB 挂在伴生对象上（跨页面滚动复用，App 生命周期）。
+ * 内存 LRU 16MB 挂在文件级单例上（跨页面滚动复用）。
  */
 @Composable
-fun AlbumThumb(uri: Uri, modifier: Modifier = Modifier) {
+fun AlbumThumb(
+    uri: Uri,
+    modifier: Modifier = Modifier,
+    onError: () -> Unit = {},
+) {
     val resolver = LocalContext.current.contentResolver
     var bmp by remember(uri) { mutableStateOf<Bitmap?>(null) }
+    var failed by remember(uri) { mutableStateOf(false) }
     LaunchedEffect(uri) {
         thumbCache.get(uri.toString())?.let { bmp = it; return@LaunchedEffect }
         val decoded = withContext(Dispatchers.IO) { decodeThumb(resolver, uri) }
         if (decoded != null) {
             thumbCache.put(uri.toString(), decoded)
             bmp = decoded
+        } else {
+            failed = true
+            onError()
         }
     }
     val b = bmp
@@ -83,7 +100,7 @@ fun AlbumThumb(uri: Uri, modifier: Modifier = Modifier) {
             contentScale = ContentScale.Crop,
         )
     } else {
-        Box(modifier.fillMaxSize().background(Ink3))
+        Box(modifier.fillMaxSize().background(if (failed) Color(0xFF2A1A1A) else Ink3))
     }
 }
 
@@ -92,7 +109,6 @@ private val thumbCache = object : LruCache<String, Bitmap>(16 * 1024 * 1024) {
 }
 
 private fun decodeThumb(resolver: android.content.ContentResolver, uri: Uri): Bitmap? = try {
-    // MediaStore 的缩略图接口在新版本上返回值不可靠，直接按原图降采样最稳。
     val bytes = resolver.openInputStream(uri)?.use { it.readBytes() } ?: return null
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
@@ -116,4 +132,25 @@ private fun sampleFor(w: Int, h: Int, target: Int): Int {
         s *= 2
     }
     return s
+}
+
+/**
+ * 顶栏文字动作：点击区域至少 48×48dp，字号统一走字级表。
+ * （原实现用 6dp 内边距的 Text，实际热区只有 ~30dp，小屏上很难点。）
+ */
+@Composable
+fun TopBarAction(
+    text: String,
+    color: Color = TextMid,
+    onClick: () -> Unit,
+) {
+    Box(
+        Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 10.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(text, style = SonnyType.body, color = color)
+    }
 }

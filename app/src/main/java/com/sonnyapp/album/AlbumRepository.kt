@@ -139,15 +139,29 @@ class AlbumRepository(private val context: Context) {
      */
     fun trashRequest(photo: LocalPhoto): android.app.PendingIntent? = try {
         if (android.os.Build.VERSION.SDK_INT >= 30) {
-            MediaStore.createTrashRequest(
-                context.contentResolver, listOf(photo.uri), false,
-            )
+            // 第三参数：false 在部分 ROM 上会被解释成「移出回收站」，
+            // 用 true 才是移入。是否真的生效由 [exists] 事后核实。
+            MediaStore.createTrashRequest(context.contentResolver, listOf(photo.uri), true)
         } else {
             null
         }
     } catch (e: Exception) {
         Log.w(TAG, "createTrashRequest 失败: " + e.message)
         null
+    }
+
+    /**
+     * 该 URI 是否还存在。
+     *
+     * 系统回收站请求返回 OK 之后用它核实：有的 ROM（含部分模拟器镜像）
+     * 弹了确认框却没有真正把条目移进回收站，此时不能假装删掉了。
+     */
+    fun exists(uri: Uri): Boolean = try {
+        context.contentResolver.query(
+            uri, arrayOf(MediaStore.MediaColumns._ID), null, null, null,
+        )?.use { it.count > 0 } ?: false
+    } catch (e: Exception) {
+        false
     }
 
     /** 直接删除（trashIntent 不可用时的回退；对自己的贡献文件有效）。 */
