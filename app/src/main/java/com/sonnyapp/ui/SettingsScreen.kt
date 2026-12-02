@@ -30,13 +30,32 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.border
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.unit.sp
+import androidx.compose.foundation.layout.size
 import androidx.compose.ui.unit.dp
 import com.sonnyapp.device.DeviceViewModel
+import com.sonnyapp.theme.AccentSoft
+import com.sonnyapp.theme.AccentTheme
+import com.sonnyapp.theme.Appearance
+import com.sonnyapp.theme.LocalSonnyPalette
+import com.sonnyapp.theme.ThemeMode
+import com.sonnyapp.theme.ViewerText
 import com.sonnyapp.theme.Accent
 import com.sonnyapp.theme.ErrorRed
 import com.sonnyapp.theme.Ink0
 import com.sonnyapp.theme.Ink1
 import com.sonnyapp.theme.Ink2
+import com.sonnyapp.theme.Ink3
+import com.sonnyapp.theme.OnAccent
 import com.sonnyapp.theme.SonnyType
 import com.sonnyapp.theme.TextHi
 import com.sonnyapp.theme.TextLo
@@ -81,6 +100,11 @@ fun SettingsScreen(
                 Spacer(Modifier.width(4.dp))
                 Text("设置", style = SonnyType.pageTitle, color = TextHi)
             }
+
+            SectionTitle("外观")
+            AppearanceCard()
+
+            Spacer(Modifier.height(10.dp))
 
             SectionTitle("保存到")
             Column(
@@ -130,7 +154,7 @@ fun SettingsScreen(
                         Text(
                             n.toString(),
                             style = SonnyType.meta,
-                            color = if (concurrency == n) Color(0xFF171204) else TextMid,
+                            color = if (concurrency == n) OnAccent else TextMid,
                             modifier = Modifier
                                 .clip(RoundedCornerShape(50))
                                 .background(if (concurrency == n) Accent else Ink2)
@@ -212,4 +236,151 @@ private fun SmallChip(text: String, onClick: () -> Unit) {
             .clickable(onClick = onClick)
             .padding(horizontal = 14.dp, vertical = 8.dp),
     )
+}
+
+
+/* ------------------------------------------------------------------ *
+ * 外观：显示模式 + 强调色
+ * ------------------------------------------------------------------ */
+
+@Composable
+private fun AppearanceCard() {
+    val mode = Appearance.mode
+    val accent = Appearance.accent
+    Column(
+        Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(Ink1)
+            .padding(16.dp),
+    ) {
+        Text("显示模式", style = SonnyType.body, color = TextHi)
+        Spacer(Modifier.height(8.dp))
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            for (m in ThemeMode.entries) {
+                ModeChip(m, selected = m == mode, modifier = Modifier.weight(1f))
+            }
+        }
+
+        Spacer(Modifier.height(18.dp))
+
+        Text("强调色", style = SonnyType.body, color = TextHi)
+        Spacer(Modifier.height(10.dp))
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            for (a in AccentTheme.entries) {
+                AccentChoice(a, selected = a == accent, modifier = Modifier.weight(1f))
+            }
+        }
+
+        Spacer(Modifier.height(18.dp))
+
+        AppearancePreview(accent)
+    }
+}
+
+/** 三选一：用 selectable + RadioButton 角色，TalkBack 会读「已选中」。 */
+@Composable
+private fun ModeChip(mode: ThemeMode, selected: Boolean, modifier: Modifier = Modifier) {
+    val accent = Accent
+    Box(
+        modifier
+            .height(44.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .background(if (selected) AccentSoft else Ink2)
+            .border(
+                width = if (selected) 1.5.dp else 0.dp,
+                color = if (selected) accent else Color.Transparent,
+                shape = RoundedCornerShape(10.dp),
+            )
+            .selectable(selected = selected, role = Role.RadioButton) {
+                Appearance.updateMode(mode)
+            },
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            mode.label,
+            style = SonnyType.aux,
+            color = if (selected) accent else TextMid,
+        )
+    }
+}
+
+/** 四个色块：选中时加描边 + 勾，色块本身显示的就是该主题下的实色。 */
+@Composable
+private fun AccentChoice(
+    accentTheme: AccentTheme,
+    selected: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val swatch = if (LocalSonnyPalette.current.dark) accentTheme.dark else accentTheme.light
+    val onSwatch = if (LocalSonnyPalette.current.dark) Color(0xFF122322) else Color.White
+    Column(
+        modifier
+            .clip(RoundedCornerShape(10.dp))
+            .selectable(selected = selected, role = Role.RadioButton) {
+                Appearance.updateAccent(accentTheme)
+            }
+            .padding(vertical = 6.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Box(
+            Modifier
+                .size(34.dp)
+                .clip(CircleShape)
+                .background(swatch)
+                .border(
+                    width = if (selected) 2.dp else 1.dp,
+                    color = if (selected) TextHi else Ink3,
+                    shape = CircleShape,
+                ),
+            contentAlignment = Alignment.Center,
+        ) {
+            if (selected) {
+                Canvas(Modifier.size(16.dp)) {
+                    val w = size.width
+                    val p = Path().apply {
+                        moveTo(w * 0.18f, w * 0.52f)
+                        lineTo(w * 0.42f, w * 0.76f)
+                        lineTo(w * 0.84f, w * 0.26f)
+                    }
+                    drawPath(p, color = onSwatch, style = Stroke(width = w * 0.16f))
+                }
+            }
+        }
+        Spacer(Modifier.height(6.dp))
+        Text(
+            accentTheme.label,
+            style = SonnyType.meta,
+            color = if (selected) TextHi else TextLo,
+            maxLines = 1,
+        )
+    }
+}
+
+/** 效果预览：一张缩略图 + 已选数量 + 主操作按钮，用的就是当前配色。 */
+@Composable
+private fun AppearancePreview(accent: AccentTheme) {
+    Row(
+        Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(Ink2)
+            .padding(12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(
+            Modifier.size(52.dp).clip(RoundedCornerShape(8.dp))
+                .background(
+                    Brush.linearGradient(
+                        listOf(Accent.copy(alpha = 0.85f), Accent.copy(alpha = 0.30f)),
+                    ),
+                ),
+        )
+        Spacer(Modifier.width(12.dp))
+        Column(Modifier.weight(1f)) {
+            Text("已选 1 张", style = SonnyType.body, color = TextHi)
+            Spacer(Modifier.height(2.dp))
+            Text("导入按钮与选中态用这个颜色", style = SonnyType.meta, color = TextLo)
+        }
+        Box(
+            Modifier.clip(RoundedCornerShape(10.dp)).background(Accent)
+                .padding(horizontal = 16.dp, vertical = 10.dp),
+        ) {
+            Text("导入", style = SonnyType.aux, color = OnAccent)
+        }
+    }
 }

@@ -41,11 +41,17 @@ import com.sonnyapp.core.dlna.DlnaItem
 import com.sonnyapp.core.importer.ImportState
 import com.sonnyapp.device.DeviceViewModel
 import com.sonnyapp.theme.Accent
+import com.sonnyapp.theme.AccentSoft
+import com.sonnyapp.theme.OnAccent
 import com.sonnyapp.theme.Ink0
 import com.sonnyapp.theme.Ink1
 import com.sonnyapp.theme.TextHi
 import com.sonnyapp.theme.TextLo
 import com.sonnyapp.theme.TextMid
+import com.sonnyapp.theme.ViewerCanvas
+import com.sonnyapp.theme.ViewerChip
+import com.sonnyapp.theme.ViewerText
+import com.sonnyapp.theme.ViewerTextDim
 import com.sonnyapp.theme.WarnAmber
 
 /**
@@ -73,7 +79,7 @@ fun PreviewScreen(
         initialPage = startIndex.coerceIn(0, (items.size - 1).coerceAtLeast(0)),
     ) { items.size }
 
-    Box(Modifier.fillMaxSize().background(Ink0)) {
+    Box(Modifier.fillMaxSize().background(ViewerCanvas)) {
         HorizontalPager(
             state = pagerState,
             modifier = Modifier.fillMaxSize(),
@@ -94,18 +100,18 @@ fun PreviewScreen(
         ) {
             Box(
                 Modifier.size(38.dp).clip(RoundedCornerShape(12.dp))
-                    .background(Color(0x66000000))
+                    .background(ViewerChip)
                     .clickableNoIndication(onBack),
                 contentAlignment = Alignment.Center,
             ) {
-                Text("‹", color = TextHi, fontSize = 22.sp)
+                Text("‹", color = ViewerText, fontSize = 22.sp)
             }
             Spacer(Modifier.size(12.dp))
             Column(Modifier.weight(1f)) {
                 val item = items.getOrNull(pagerState.currentPage)
                 Text(
                     item?.title ?: "",
-                    color = TextHi, fontSize = 13.sp, fontWeight = FontWeight.Medium,
+                    color = ViewerText, fontSize = 13.sp, fontWeight = FontWeight.Medium,
                     fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
                     maxLines = 1, overflow = TextOverflow.Ellipsis,
                 )
@@ -115,12 +121,12 @@ fun PreviewScreen(
                         item.isRaw -> "RAW · 仅 JPEG 预览"
                         else -> "JPEG 原图"
                     },
-                    color = TextLo, fontSize = 10.sp,
+                    color = ViewerTextDim, fontSize = 10.sp,
                 )
             }
             Text(
                 (pagerState.currentPage + 1).toString() + " / " + items.size,
-                color = TextMid, fontSize = 11.sp,
+                color = ViewerTextDim, fontSize = 11.sp,
                 fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
             )
         }
@@ -167,7 +173,7 @@ private fun PreviewPage(
                             color = Accent, strokeWidth = 2.5.dp,
                         )
                         Spacer(Modifier.height(12.dp))
-                        Text("加载预览…", color = TextLo, fontSize = 11.sp)
+                        Text("加载预览…", color = ViewerTextDim, fontSize = 11.sp)
                     }
                 }
             }
@@ -178,13 +184,13 @@ private fun PreviewPage(
             val pct = (fullBytes * 100 / item.originalSize).toInt().coerceIn(0, 99)
             Text(
                 "加载原图 $pct%",
-                color = Color(0xCCF2EFE9), fontSize = 11.sp,
+                color = ViewerText, fontSize = 11.sp,
                 fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
                 modifier = Modifier
                     .align(Alignment.TopCenter)
                     .padding(top = 96.dp)
                     .clip(RoundedCornerShape(50))
-                    .background(Color(0x99000000))
+                    .background(ViewerChip)
                     .padding(horizontal = 12.dp, vertical = 6.dp),
             )
         }
@@ -196,7 +202,7 @@ private fun PreviewPage(
                     .align(Alignment.TopCenter)
                     .padding(top = 96.dp)
                     .clip(RoundedCornerShape(50))
-                    .background(Color(0x99000000))
+                    .background(ViewerChip)
                     .padding(horizontal = 12.dp, vertical = 6.dp),
             )
         }
@@ -206,7 +212,7 @@ private fun PreviewPage(
             Modifier.align(Alignment.BottomCenter).fillMaxWidth()
                 .background(
                     androidx.compose.ui.graphics.Brush.verticalGradient(
-                        listOf(Color.Transparent, Color(0xE608080A)),
+                        listOf(Color.Transparent, ViewerCanvas.copy(alpha = 0.92f)),
                     ),
                 )
                 .safeDrawingPadding()
@@ -220,7 +226,7 @@ private fun PreviewPage(
                 Column {
                     Text(
                         item.title,
-                        color = TextHi, fontSize = 12.sp,
+                        color = ViewerText, fontSize = 12.sp,
                         fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
                     )
                     Text(
@@ -230,7 +236,7 @@ private fun PreviewPage(
                             else item.resources.firstOrNull { it.isPreviewLarge }?.sizeBytes ?: 0L
                             append(if (bytes > 0) DeviceViewModel.humanSize(bytes) else "大小未知")
                         },
-                        color = TextLo, fontSize = 10.sp,
+                        color = ViewerTextDim, fontSize = 10.sp,
                         fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
                     )
                 }
@@ -240,7 +246,7 @@ private fun PreviewPage(
                         color = Accent, fontSize = 11.sp,
                         modifier = Modifier
                             .clip(RoundedCornerShape(50))
-                            .background(Color(0x1FE8A33D))
+                            .background(AccentSoft)
                             .clickableNoIndication {
                                 fullLoading = true
                                 fullFailed = false
@@ -272,7 +278,7 @@ private fun PreviewPage(
                         } else "…"
                         Text(
                             "导入中 $pct",
-                            color = Color(0xFF171204), fontSize = 14.sp,
+                            color = OnAccent, fontSize = 14.sp,
                         )
                     }
                 }
@@ -293,7 +299,7 @@ private fun PreviewPage(
                     ) {
                         Text(
                             if (item.isRaw) "导入 JPEG 预览" else "导入原图",
-                            color = Color(0xFF171204), fontSize = 14.sp,
+                            color = OnAccent, fontSize = 14.sp,
                             fontWeight = FontWeight.Medium,
                         )
                     }

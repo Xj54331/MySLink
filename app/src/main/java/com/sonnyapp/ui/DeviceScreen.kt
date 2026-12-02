@@ -63,9 +63,15 @@ import com.sonnyapp.theme.Ink1
 import com.sonnyapp.theme.Ink2
 import com.sonnyapp.theme.Ink3
 import com.sonnyapp.theme.SonnyType
+import com.sonnyapp.theme.OnAccent
+import com.sonnyapp.theme.ErrorSoft
 import com.sonnyapp.theme.TextHi
 import com.sonnyapp.theme.TextLo
 import com.sonnyapp.theme.TextMid
+import com.sonnyapp.theme.ViewerCanvas
+import com.sonnyapp.theme.ViewerChip
+import com.sonnyapp.theme.ViewerText
+import com.sonnyapp.theme.ViewerTextDim
 import kotlinx.coroutines.delay
 
 /**
@@ -414,7 +420,7 @@ private fun FilterRow(filter: FilterMode, count: Int, onToggleFilter: () -> Unit
         Text(
             if (filter == FilterMode.ORIGINALS_ONLY) "仅原图" else "全部（含 RAW 预览）",
             style = SonnyType.meta,
-            color = if (filter == FilterMode.ORIGINALS_ONLY) Color(0xFF171204) else TextMid,
+            color = if (filter == FilterMode.ORIGINALS_ONLY) OnAccent else TextMid,
             modifier = Modifier
                 .clip(RoundedCornerShape(50))
                 .background(if (filter == FilterMode.ORIGINALS_ONLY) Accent else Ink1)
@@ -456,7 +462,7 @@ private fun ScanBanner(
     Row(
         Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)
             .clip(RoundedCornerShape(12.dp))
-            .background(if (failed > 0) Color(0x1FE2574C) else Ink1)
+            .background(if (failed > 0) ErrorSoft else Ink1)
             .clickable(enabled = failed > 0) { onRetry() }
             .padding(horizontal = 12.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -526,12 +532,12 @@ private fun DeviceCell(
         // 底部信息：只有文件名与规格，图本身是主角
         Column(
             Modifier.align(Alignment.BottomStart).fillMaxWidth()
-                .background(Color(0x99000000))
+                .background(ViewerCanvas.copy(alpha = 0.62f))
                 .padding(horizontal = 5.dp, vertical = 3.dp),
         ) {
             Text(
                 item.title,
-                style = SonnyType.cellMeta, color = TextHi, maxLines = 1,
+                style = SonnyType.cellMeta, color = ViewerText, maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
             Text(
@@ -540,7 +546,7 @@ private fun DeviceCell(
                 } else {
                     "RAW · JPEG 预览"
                 },
-                style = SonnyType.cellMeta, color = TextLo, maxLines = 1,
+                style = SonnyType.cellMeta, color = ViewerTextDim, maxLines = 1,
             )
         }
 
@@ -548,17 +554,17 @@ private fun DeviceCell(
             Box(
                 Modifier.align(Alignment.TopStart).padding(4.dp)
                     .clip(RoundedCornerShape(4.dp))
-                    .background(Color(0xCC0C0C0E))
+                    .background(ViewerCanvas.copy(alpha = 0.8f))
                     .padding(horizontal = 4.dp, vertical = 1.dp),
             ) {
-                Text("RAW", style = SonnyType.cellMeta, color = TextMid)
+                Text("RAW", style = SonnyType.cellMeta, color = ViewerText)
             }
         }
 
         val task = importTask
         if (task != null && !task.isFinished) {
             Box(
-                Modifier.fillMaxSize().background(Color(0x990C0C0E)),
+                Modifier.fillMaxSize().background(ViewerCanvas.copy(alpha = 0.62f)),
                 contentAlignment = Alignment.Center,
             ) {
                 if (task.state == ImportState.RUNNING && task.fraction >= 0f) {
@@ -588,17 +594,17 @@ private fun DeviceCell(
                 Text(
                     "$selectOrder",
                     style = SonnyType.cellMeta,
-                    color = Color(0xFF171204),
+                    color = OnAccent,
                 )
             }
 
             downloaded -> Box(
                 Modifier.align(Alignment.TopEnd).padding(4.dp)
                     .clip(RoundedCornerShape(50))
-                    .background(Color(0xCC26262B))
+                    .background(ViewerChip)
                     .padding(horizontal = 4.dp, vertical = 1.dp),
             ) {
-                Text("已导入", style = SonnyType.cellMeta, color = TextMid)
+                Text("已导入", style = SonnyType.cellMeta, color = ViewerText)
             }
         }
     }

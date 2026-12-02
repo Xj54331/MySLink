@@ -31,6 +31,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import com.sonnyapp.theme.Accent
+import com.sonnyapp.theme.ErrorSoft
 import com.sonnyapp.theme.Ink2
 import com.sonnyapp.theme.Ink3
 import com.sonnyapp.theme.SonnyType
@@ -100,7 +101,7 @@ fun AlbumThumb(
             contentScale = ContentScale.Crop,
         )
     } else {
-        Box(modifier.fillMaxSize().background(if (failed) Color(0xFF2A1A1A) else Ink3))
+        Box(modifier.fillMaxSize().background(if (failed) ErrorSoft else Ink3))
     }
 }
 
