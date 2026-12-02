@@ -23,6 +23,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -46,6 +47,14 @@ import com.sonnyapp.theme.TextMid
  */
 @Composable
 fun ConnectHelpSheet(vm: DeviceViewModel, onClose: () -> Unit) {
+    // 弹层内容是「SSID / 密码 / 地址」几个输入框，键盘一定会弹。
+    // Dialog 默认窗口不跟随输入法缩放，必须显式要求 ADJUST_RESIZE，
+    // 否则 insets 里根本拿不到 IME 高度，imePadding() 也无从生效。
+    val rootView = LocalView.current
+    androidx.compose.runtime.SideEffect {
+        (rootView.parent as? androidx.compose.ui.window.DialogWindowProvider)?.window
+            ?.setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+    }
     var ssid by remember { mutableStateOf(vm.savedSsid) }
     var pass by remember { mutableStateOf(vm.savedPass) }
     var addr by remember { mutableStateOf("") }
@@ -54,7 +63,9 @@ fun ConnectHelpSheet(vm: DeviceViewModel, onClose: () -> Unit) {
     BackHandler { onClose() }
 
     Column(
-        Modifier.fillMaxSize().background(Ink0).safeDrawingPadding()
+        // inset 交给 Dialog 窗口处理（decorFitsSystemWindows = true），
+        // 这里只负责滚动；输入框聚焦时 Compose 会把它带进可视区。
+        Modifier.fillMaxSize().background(Ink0)
             .verticalScroll(rememberScrollState())
             .padding(horizontal = 16.dp),
     ) {

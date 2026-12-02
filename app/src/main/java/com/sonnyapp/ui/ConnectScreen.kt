@@ -197,8 +197,15 @@ fun ConnectPane(
                 .padding(horizontal = 14.dp, vertical = 8.dp),
         )
 
-        // 只在有具体原因时显示状态行，避免与上面的卡片重复
-        if (status.isNotBlank()) {
+        // 状态行只补充「上面没说过」的信息。
+        // 未找到 / 已断开这几种状态，标题和说明已经把话说完了，
+        // 再重复一遍只会让人以为出了第二个问题。
+        val statusAddsInfo = status.isNotBlank() &&
+            phase != CameraPhase.NO_SERVICE &&
+            phase != CameraPhase.DISCONNECTED &&
+            phase != CameraPhase.CHECKING &&
+            phase != CameraPhase.DISCOVERING
+        if (statusAddsInfo) {
             Spacer(Modifier.height(10.dp))
             Text(
                 status,
@@ -217,7 +224,10 @@ fun ConnectPane(
             onDismissRequest = { helpOpen = false },
             properties = androidx.compose.ui.window.DialogProperties(
                 usePlatformDefaultWidth = false,
-                decorFitsSystemWindows = false,
+                // 这一页全是输入框，键盘一定会弹。让窗口跟随系统栏与输入法缩放
+                // （不手动处理 inset），输入框聚焦时 Compose 会自动把它滚进可视区，
+                // 「按地址直连」也就不会被键盘压在下面。
+                decorFitsSystemWindows = true,
             ),
         ) {
             Box(Modifier.fillMaxSize()) {
