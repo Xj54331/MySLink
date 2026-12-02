@@ -55,8 +55,12 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.sonnyapp.core.importer.ImportBatch
 import com.sonnyapp.core.importer.ImportRecord
-import com.sonnyapp.preview.RegionZoomableImage
+import com.sonnyapp.preview.PhotoViewer
+import com.sonnyapp.preview.ViewerAction
+import com.sonnyapp.preview.ViewerCaption
+import com.sonnyapp.preview.ViewerItem
 import com.sonnyapp.theme.Accent
+import com.sonnyapp.theme.OnAccent
 import com.sonnyapp.theme.ErrorRed
 import com.sonnyapp.theme.Ink0
 import com.sonnyapp.theme.Ink1
@@ -241,7 +245,7 @@ fun ImportedScreen(
                                 Text(
                                     "JPEG 预览",
                                     style = SonnyType.cellMeta,
-                                    color = Color(0xFF171204),
+                                    color = OnAccent,
                                     modifier = Modifier
                                         .align(Alignment.TopStart)
                                         .padding(4.dp)
@@ -459,69 +463,35 @@ private fun RecordViewer(
     startIndex: Int,
     onClose: () -> Unit,
 ) {
-    val pagerState = rememberPagerState(initialPage = startIndex) { records.size }
-    val record = records.getOrNull(pagerState.currentPage)
-    var missing by remember(record?.uri) { mutableStateOf(false) }
-
-    Box(Modifier.fillMaxSize().background(Color(0xFF08080A))) {
-        HorizontalPager(
-            state = pagerState,
-            modifier = Modifier.fillMaxSize(),
-            key = { records[it].uri },
-        ) { page ->
-            val r = records[page]
-            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                AlbumThumb(Uri.parse(r.uri), Modifier.fillMaxSize()) { missing = true }
-                if (missing) {
-                    Text(
-                        "文件已移走或删除",
-                        style = SonnyType.body, color = TextLo,
-                    )
-                }
-            }
-        }
-
-        Row(
-            Modifier.align(Alignment.TopCenter).fillMaxWidth().statusBarsPadding()
-                .padding(horizontal = 12.dp, vertical = 12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(
-                "关闭",
-                style = SonnyType.body, color = TextHi,
-                modifier = Modifier.clip(RoundedCornerShape(10.dp))
-                    .background(Color(0x66000000))
-                    .clickable(onClick = onClose)
-                    .padding(horizontal = 12.dp, vertical = 8.dp),
-            )
-            Spacer(Modifier.weight(1f))
-            Text(
-                "${pagerState.currentPage + 1} / ${records.size}",
-                style = SonnyType.meta, color = TextMid,
-            )
-        }
-
-        Column(
-            Modifier.align(Alignment.BottomCenter).fillMaxWidth().navigationBarsPadding()
-                .padding(horizontal = 16.dp, vertical = 16.dp),
-        ) {
-            Text(
-                record?.title ?: "",
-                style = SonnyType.body, color = TextHi,
-                maxLines = 1, overflow = TextOverflow.Ellipsis,
-            )
-            Text(
-                record?.let {
-                    (if (it.bytes > 0) humanSize(it.bytes) else "大小未知") +
-                        (if (it.takenAt > 0) " · 拍摄于 ${Dates.prettyTime(it.takenAt)}" else "")
-                } ?: "",
-                style = SonnyType.meta, color = TextLo,
+    // 批次记录里存的是**实际写入后的目标 URI** —— 直接按它打开，
+    // 不再经过「按文件名猜路径」那一层。
+    val items = remember(records) {
+        records.map { r ->
+            ViewerItem(
+                key = "record:" + r.uri,
+                uri = Uri.parse(r.uri),
+                filePath = null,
+                title = r.title.ifBlank { "照片" },
+                subtitle = buildString {
+                    append(if (r.bytes > 0) humanSize(r.bytes) else "大小未知")
+                    if (r.takenAt > 0) append(" · 拍摄于 " + Dates.prettyTime(r.takenAt))
+                    if (r.isPreview) append(" · JPEG 预览")
+                },
+                contentDescription = r.title.ifBlank { "照片" },
             )
         }
     }
+    PhotoViewer(items = items, startIndex = startIndex, onClose = onClose) { item ->
+        ViewerCaption(item?.title ?: "", item?.subtitle ?: "")
+    }
 }
 
-/** 按拍摄日期浏览的查看器：支持缩放、分享、移入回收站。 */
+/**
+ * 按拍摄日期浏览的查看器：与批次入口共用同一个全屏组件。
+ *
+ * 照片可能只有 content URI（自选目录、媒体库重建）也可能有真实文件路径，
+ * [ViewerItem] 把两者都给出去，解码端自己挑更好的那条路 —— 手势不再因入口而异。
+ */
 @Composable
 private fun AlbumViewer(
     photos: List<AlbumRepository.LocalPhoto>,
@@ -530,81 +500,41 @@ private fun AlbumViewer(
     onShare: (AlbumRepository.LocalPhoto) -> Unit,
     onDelete: (AlbumRepository.LocalPhoto) -> Unit,
 ) {
-    val pagerState = rememberPagerState(initialPage = startIndex) { photos.size }
-    val photo = photos.getOrNull(pagerState.currentPage)
-
-    Box(Modifier.fillMaxSize().background(Color(0xFF08080A))) {
-        HorizontalPager(
-            state = pagerState,
-            modifier = Modifier.fillMaxSize(),
-            key = { photos[it].id },
-        ) { page ->
-            val p = photos[page]
-            val path = p.filePath
-            if (path != null) {
-                RegionZoomableImage(path, Modifier.fillMaxSize())
-            } else {
-                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    AlbumThumb(p.uri, Modifier.fillMaxSize())
-                }
-            }
-        }
-
-        Row(
-            Modifier.align(Alignment.TopCenter).fillMaxWidth().statusBarsPadding()
-                .padding(horizontal = 12.dp, vertical = 12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(
-                "返回",
-                style = SonnyType.body, color = TextHi,
-                modifier = Modifier.clip(RoundedCornerShape(10.dp))
-                    .background(Color(0x66000000))
-                    .clickable(onClick = onClose)
-                    .padding(horizontal = 12.dp, vertical = 8.dp),
-            )
-            Spacer(Modifier.width(10.dp))
-            Column(Modifier.weight(1f)) {
-                Text(
-                    photo?.name ?: "",
-                    style = SonnyType.meta, color = TextHi,
-                    maxLines = 1, overflow = TextOverflow.Ellipsis,
-                )
-                Text(
-                    photo?.let {
-                        (if (it.width > 0) "${it.width}×${it.height} · " else "") +
-                            humanSize(it.size)
-                    } ?: "",
-                    style = SonnyType.meta, color = TextLo,
-                )
-            }
-            Text(
-                "${pagerState.currentPage + 1} / ${photos.size}",
-                style = SonnyType.meta, color = TextMid,
+    val items = remember(photos) {
+        photos.map { p ->
+            ViewerItem(
+                key = "album:" + p.id,
+                uri = p.uri,
+                filePath = p.filePath,
+                title = p.name,
+                subtitle = buildString {
+                    if (p.width > 0) append("${p.width}×${p.height} · ")
+                    append(humanSize(p.size))
+                    if (p.isPreview) append(" · JPEG 预览")
+                },
+                contentDescription = p.name + if (p.isPreview) "，JPEG 预览" else "",
             )
         }
+    }
+    val byKey = remember(photos) { photos.associateBy { "album:" + it.id } }
 
-        Row(
-            Modifier.align(Alignment.BottomCenter).fillMaxWidth().navigationBarsPadding()
-                .padding(horizontal = 16.dp, vertical = 16.dp),
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            Button(
-                onClick = { photo?.let(onShare) },
-                shape = RoundedCornerShape(12.dp),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = Ink2, contentColor = TextHi,
-                ),
-                modifier = Modifier.weight(1f).height(48.dp),
-            ) { Text("分享", style = SonnyType.body) }
-            Button(
-                onClick = { photo?.let(onDelete) },
-                shape = RoundedCornerShape(12.dp),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = Color(0x1FE2574C), contentColor = ErrorRed,
-                ),
-                modifier = Modifier.weight(1f).height(48.dp),
-            ) { Text("删除", style = SonnyType.body) }
+    PhotoViewer(items = items, startIndex = startIndex, onClose = onClose) { item ->
+        val photo = item?.let { byKey[it.key] }
+        ViewerCaption(item?.title ?: "", item?.subtitle ?: "")
+        if (photo != null) {
+            Spacer(Modifier.height(12.dp))
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                ViewerAction("分享", Modifier.weight(1f)) { onShare(photo) }
+                ViewerAction(
+                    "删除",
+                    Modifier.weight(1f),
+                    container = ErrorRed.copy(alpha = 0.20f),
+                    content = ErrorRed,
+                ) { onDelete(photo) }
+            }
         }
     }
 }
