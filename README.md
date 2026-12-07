@@ -39,7 +39,7 @@ SonnyLink 用 Wi-Fi 把老款索尼相机里的照片导入 Android 手机。可
 
 ## 下载与构建
 
-目前 GitHub Releases 暂无可下载的 APK。可从 [Releases 页面](https://github.com/Xj54331/MySLink/releases) 查看发布状态，或克隆源码构建调试包。
+Android 10 及以上可下载 [SonnyLink v2.0.0 APK](https://github.com/Xj54331/MySLink/releases/download/v2.0.0/SonnyLink-v2.0.0.apk)。[查看发布说明](https://github.com/Xj54331/MySLink/releases/tag/v2.0.0)
 
 源码构建需要 **JDK 17** 和 **Android SDK 36**。在仓库根目录运行：
 
