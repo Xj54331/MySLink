@@ -4,12 +4,15 @@ import android.content.Context
 import android.net.Network
 import android.util.Log
 import com.sonnyapp.camera.CameraNetwork
+import com.sonnyapp.camera.cameraDescriptionUrls
 import com.sonnyapp.camera.DlnaClient
 import com.sonnyapp.camera.WifiState
 import com.sonnyapp.core.dlna.DidlResult
 import com.sonnyapp.core.dlna.DlnaItem
 import com.sonnyapp.core.dlna.DlnaPaging
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.withContext
 import java.io.InputStream
 import java.io.OutputStream
@@ -41,10 +44,21 @@ sealed class ConnectFailure(val text: String) {
  * 下载落盘逻辑在 ImportManager（队列化）；这里只保留「会话能力」——
  * 发现、浏览、开流、下载一段字节。
  */
-class DeviceRepository(private val context: Context) {
+class DeviceRepository(private val context: Context, onLost: () -> Unit) {
 
-    private val net = CameraNetwork(context)
-    private var client: DlnaClient? = null
+    @Volatile private var source: WiredSource? = null
+    val wired: Boolean get() = source != null
+    val usbId: Int? get() = source?.usbId
+    fun readerUri(item: DlnaItem): android.net.Uri? = source?.readerUri(item)
+    internal fun attach(source: WiredSource) {
+        disconnect()
+        this.source = source
+        synchronized(log) { log.setLength(0) }
+        note(if (usbId == null) "已打开读卡器目录" else "已通过 USB 打开相机")
+    }
+
+    private val net = CameraNetwork(context, onLost)
+    @Volatile private var client: DlnaClient? = null
 
     /** 逐行记录，供诊断日志展示。 */
     private val log = StringBuilder()
@@ -56,18 +70,26 @@ class DeviceRepository(private val context: Context) {
 
     fun logText(): String = synchronized(log) { log.toString() }
 
-    val network: Network? get() = net.network
-    val isReady: Boolean get() = client?.isReady == true
-    fun wifiState(): WifiState = net.wifiState()
-    val friendlyName: String get() = client?.friendlyName ?: ""
+    fun recordIdle(state: WifiState) {
+        synchronized(log) {
+            if (log.isNotEmpty()) return
+            note(if (!state.connected) "未发现已连接的 Wi-Fi，等待连接热点"
+                else "未识别为相机热点，尚未发起搜索。点「检测当前 Wi-Fi」可手动检测。")
+        }
+    }
 
-    /**
-     * 相机身份：换机 / 换卡后缓存必须能区分。
-     * 用「型号名 + 控制地址主机」组合 —— 同型号两台相机靠主机区分，
-     * 同一台相机重启后仍然稳定（热点网关不变）。
-     */
+    val network: Network? get() = net.network
+    val isReady: Boolean get() = wired || (net.network != null && client?.isReady == true)
+    fun wifiState(): WifiState = net.wifiState()
+    val friendlyName: String get() = source?.name ?: client?.friendlyName ?: ""
+    val displayName: String get() = source?.name ?: cameraDisplayName(friendlyName, client?.modelName.orEmpty())
+
+    /** 优先用 UPnP 设备标识区分同型号、同网关相机。旧设备缺少 UDN 时回退到名称和主机。 */
     val deviceKey: String
         get() {
+            source?.let { return it.key }
+            val id = client?.deviceId.orEmpty()
+            if (id.isNotBlank()) return java.util.UUID.nameUUIDFromBytes(id.toByteArray()).toString()
             val name = friendlyName
             if (name.isEmpty()) return ""
             val host = try {
@@ -82,22 +104,22 @@ class DeviceRepository(private val context: Context) {
      * 用**系统已经连上**的 Wi-Fi（用户在系统设置里连的相机热点）。
      * 不弹系统对话框，也不需要 SSID/密码。
      */
-    suspend fun connectViaSystemWifi(): ConnectFailure? = withContext(Dispatchers.IO) {
+    suspend fun connectViaSystemWifi(auto: Boolean): ConnectFailure? = withContext(Dispatchers.IO) {
         synchronized(log) { log.setLength(0) }
-        note("[1/3] 采用系统已连接的 Wi-Fi")
+        note("[1/2] 采用系统已连接的 Wi-Fi")
         val n = net.adoptSystemWifi()
         if (n == null) {
             note("      没有可用的 Wi-Fi 连接")
             return@withContext ConnectFailure.NoWifi
         }
         note("      Network = " + n)
-        afterNetwork(n)
+        afterNetwork(n, auto)
     }
 
     /** 连热点 + DLNA 发现。返回错误信息，成功返回 null。 */
     suspend fun connect(ssid: String, passphrase: String?): ConnectFailure? = withContext(Dispatchers.IO) {
         synchronized(log) { log.setLength(0) }
-        note("[1/3] 连接相机热点 " + ssid)
+        note("[1/2] 连接相机热点 " + ssid)
         try {
             net.connect(ssid, passphrase)
             net.acquireMulticastLock()
@@ -125,7 +147,7 @@ class DeviceRepository(private val context: Context) {
             )
         }
         note("[2/2] 抓取设备描述")
-        val c = DlnaClient(n)
+        val c = DlnaClient(n, ::note)
         val ok = try {
             c.discoverAtLocation(location)
         } catch (e: Exception) {
@@ -133,35 +155,48 @@ class DeviceRepository(private val context: Context) {
             false
         }
         if (!ok) {
+            if (c.accessDenied) return@withContext ConnectFailure.NoLocalNetworkPermission
             return@withContext ConnectFailure.Other(
                 "无法从该地址读取 DLNA 设备描述。\n请检查地址（形如 http://192.168.122.1:64321/dd.xml）。",
             )
         }
         note("      设备 = " + c.friendlyName)
         note("      控制地址 = " + c.controlUrl)
+        if (net.network != n) return@withContext ConnectFailure.Other("相机网络已断开")
         client = c
         null
     }
 
     /** 网络就绪后做 DLNA 发现。返回错误信息，成功返回 null。 */
-    private fun afterNetwork(n: Network): ConnectFailure? {
-        note("[2/3] SSDP 发现 DLNA 媒体服务器")
-        val c = DlnaClient(n)
+    private fun afterNetwork(n: Network, auto: Boolean = false): ConnectFailure? {
+        note("[2/2] SSDP 发现 DLNA 媒体服务器")
+        val c = DlnaClient(n, ::note)
         val ok = try {
-            c.discover()
+            val state = net.wifiState(n)
+            note("Wi-Fi $n · IPv4 ${state.localIp} · 网关 ${state.gateway} · 互联网验证 ${state.validated}")
+            c.discover() || (net.network == n && cameraDescriptionUrls(
+                net.localAddress(n)?.hostAddress, net.gatewayAddress(n), !auto || state.looksLikeCamera,
+            ).any { url ->
+                note("尝试热点直连 $url")
+                c.discoverAtLocation(url)
+            })
         } catch (e: Exception) {
             note("      异常: " + (e.message ?: ""))
             false
+        } finally {
+            net.releaseMulticastLock()
         }
         if (!ok) {
-            note("      未发现媒体服务（相机可能不在「发送到智能手机」模式）")
+            if (c.accessDenied) return ConnectFailure.NoLocalNetworkPermission
+            if (c.remoteControlOnly) return ConnectFailure.Other(
+                "相机处于遥控模式。请退出遥控，选择「发送到智能手机 → 在智能手机上选择」。",
+            )
+            note("未发现相册服务，请确认相机处于发送模式")
             return ConnectFailure.NoService
         }
         note("      设备 = " + c.friendlyName)
         note("      控制地址 = " + c.controlUrl)
-        note("[3/3] 读取支持的格式")
-        val protos = try { c.readProtocolInfo() } catch (e: Exception) { emptyList() }
-        note("      格式数 = " + protos.size)
+        if (net.network != n) return ConnectFailure.Other("相机网络已断开")
         client = c
         return null
     }
@@ -176,12 +211,18 @@ class DeviceRepository(private val context: Context) {
         objectId: String = "0",
         requestCount: Int = DlnaPaging.REQUEST_COUNT,
     ): DidlResult = withContext(Dispatchers.IO) {
+        source?.let { s ->
+            val result = s.browse(objectId)
+            if (result.failed) note("目录读取失败 · " + result.error)
+            return@withContext result
+        }
         val c = client ?: return@withContext DidlResult(
             failed = true,
             error = "未连接相机",
         )
         var pages = 0
         val r = DlnaPaging.browseAll(requestCount) { start, count ->
+            ensureActive()
             pages++
             try {
                 c.browse(objectId, start, count)
@@ -200,7 +241,7 @@ class DeviceRepository(private val context: Context) {
     /** 打开一个资源的字节流（缩略图/预览/下载共用）。调用方负责关闭。 */
     suspend fun openStream(url: String): InputStream? = withContext(Dispatchers.IO) {
         try {
-            client?.openStream(url)
+            if (url.startsWith("wired://")) source?.preview(url) else client?.openStream(url)
         } catch (e: Exception) {
             null
         }
@@ -219,22 +260,28 @@ class DeviceRepository(private val context: Context) {
         onProgress: (Long) -> Unit,
         onContentLength: (Long) -> Unit = {},
     ): Long = withContext(Dispatchers.IO) {
+        if (url.startsWith("wired://")) return@withContext source?.download(url, out, onProgress, onContentLength) ?: -1L
         val c = client ?: return@withContext -1L
         try {
             var reported = false
-            c.download(url, out) { done, total ->
+            c.download(url, out, checkActive = { ensureActive() }) { done, total ->
                 if (!reported && total > 0) {
                     reported = true
                     onContentLength(total)
                 }
                 onProgress(done)
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
+            note("下载失败: " + e.message)
             -1L
         }
     }
 
     fun disconnect() {
+        source?.close()
+        source = null
         client = null
         try { net.release() } catch (e: Exception) { }
     }

@@ -51,23 +51,29 @@ data class DlnaItem(
     val thumbnailUrl: String? get() = resources.firstOrNull { it.isThumbnail }?.url
     val previewUrl: String?
         get() = resources.firstOrNull { it.isPreviewLarge }?.url
-            ?: resources.firstOrNull { !it.isThumbnail }?.url
+            ?: resources.firstOrNull { !it.isThumbnail && !isVideo && !(isRaw && it.isOriginal) }?.url
 
-    /** 卡上原文件地址；RAW / 视频没有，返回 null。 */
-    val originalUrl: String? get() = resources.firstOrNull { it.isOriginal }?.url
+    /** 仅在相机明确提供原文件时可用。 */
+    val originalUrl: String? get() = original?.url
 
     /** 原文件大小（字节）；未知返回 -1。 */
-    val originalSize: Long get() = resources.firstOrNull { it.isOriginal }?.sizeBytes ?: -1L
+    val originalSize: Long get() = original?.sizeBytes ?: -1L
 
+    private val original: DlnaResource?
+        get() = resources.firstOrNull {
+            it.isOriginal && (!isVideo || !it.protocolInfo.contains("image/", true))
+        } ?: resources.firstOrNull {
+            isVideo && !it.isConverted && it.protocolInfo.contains("video/", true)
+        }
     val extension: String get() = title.substringAfterLast('.', "").uppercase()
 
-    val isRaw: Boolean get() = extension == "ARW" || extension == "RAW" || extension == "SRF"
+    val isRaw: Boolean get() = extension in setOf("ARW", "RAW", "SRF", "SR2", "DNG", "RW2", "CR2", "CR3", "NEF", "RAF", "ORF")
 
     val isVideo: Boolean
         get() = upnpClass.contains("videoItem") ||
-            extension in setOf("MP4", "MTS", "M2TS", "MOV", "AVI", "MPG")
+            extension in setOf("MP4", "MTS", "M2TS", "MOV", "AVI", "MPG", "M4V", "MKV", "WEBM", "3GP")
 
-    /** 能否下载到卡上的原文件。RAW / 视频为 false。 */
+    /** 能否下载到卡上的原文件。Wi-Fi 上 RAW 常常只有预览。 */
     val canDownloadOriginal: Boolean get() = originalUrl != null
 
     /**
@@ -76,7 +82,7 @@ data class DlnaItem(
      * 优先卡上原文件（ORG_）；RAW 没有原文件时退而求其次给**大预览**（LRG_）。
      * 这样 RAW 至少能下到一张看得清的图，而不是完全没得下。
      */
-    val bestDownloadUrl: String? get() = originalUrl ?: previewUrl
+    val bestDownloadUrl: String? get() = originalUrl ?: previewUrl.takeUnless { isVideo }
 
     /** 上面那个 URL 是不是卡上原文件。 */
     val downloadIsOriginal: Boolean get() = originalUrl != null

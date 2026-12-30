@@ -8,7 +8,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.lerp
 
 /*
- * 配色系统：**明暗两套 × 四套强调色**。
+ * 配色系统：**明暗两套 × 五套强调色**。
  *
  * 背景 / 表面 / 文字是中性色（雾白或中性墨），强调色只管主操作与选中态 ——
  * 照片始终保持原始颜色，界面不抢画面。
@@ -18,20 +18,21 @@ import androidx.compose.ui.graphics.lerp
  * （可组合函数的默认参数算），非可组合代码请显式接收 Color 参数。
  */
 
-/** 四套强调色。浅色主题用深一档的实色，深色主题用亮一档的实色。 */
+/** 五套强调色。浅色主题用深一档的实色，深色主题用亮一档的实色。 */
 enum class AccentTheme(
     val id: String,
     val label: String,
     val light: Color,
     val dark: Color,
 ) {
+    AUTO("auto", "默认", Color(0xFF2056EA), Color(0xFFFF731F)),
     PINE("pine", "海松绿", Color(0xFF006A60), Color(0xFF66DBBD)),
     BLUE("blue", "海蓝", Color(0xFF2759A5), Color(0xFFA9C7FF)),
     PURPLE("purple", "雾紫", Color(0xFF704789), Color(0xFFDCB1F3)),
     TERRA("terra", "赤陶", Color(0xFF8C481F), Color(0xFFFFB58A));
 
     companion object {
-        fun fromId(id: String?): AccentTheme = entries.firstOrNull { it.id == id } ?: PINE
+        fun fromId(id: String?): AccentTheme = entries.firstOrNull { it.id == id } ?: AUTO
     }
 }
 
@@ -90,17 +91,17 @@ data class SonnyPalette(
 /** 明暗两套中性色 + 传入的强调色。 */
 fun sonnyPalette(dark: Boolean, accentTheme: AccentTheme): SonnyPalette {
     val accent = if (dark) accentTheme.dark else accentTheme.light
-    val onAccent = if (dark) Color(0xFF122322) else Color.White
+    val onAccent = if (dark) Color(0xFF0D0D10) else Color.White
     return if (dark) {
         SonnyPalette(
             dark = true,
-            bg = Color(0xFF101615),
-            surface = Color(0xFF1A2321),
-            surfaceAlt = Color(0xFF232E2B),
-            outline = Color(0xFF2F3B37),
-            textHi = Color(0xFFEAF1ED),
-            textMid = Color(0xFFB5C3BC),
-            textLo = Color(0xFF8B9A93),
+            bg = Color(0xFF0B0C0E),
+            surface = Color(0xFF141518),
+            surfaceAlt = Color(0xFF202226),
+            outline = Color(0xFF34363B),
+            textHi = Color(0xFFF7F8FA),
+            textMid = Color(0xFFC4C6CD),
+            textLo = Color(0xFFA0A4AE),
             accent = accent,
             onAccent = onAccent,
             accentPressed = lerp(accent, Color.Black, 0.22f),
@@ -119,13 +120,13 @@ fun sonnyPalette(dark: Boolean, accentTheme: AccentTheme): SonnyPalette {
     } else {
         SonnyPalette(
             dark = false,
-            bg = Color(0xFFF5F7F6),
+            bg = Color(0xFFF9FAFE),
             surface = Color(0xFFFFFFFF),
-            surfaceAlt = Color(0xFFEDF1EF),
-            outline = Color(0xFFDDE4E1),
-            textHi = Color(0xFF172420),
-            textMid = Color(0xFF485B54),
-            textLo = Color(0xFF5F6F68),
+            surfaceAlt = Color(0xFFEEF1F8),
+            outline = Color(0xFFDDE2EF),
+            textHi = Color(0xFF101932),
+            textMid = Color(0xFF46516A),
+            textLo = Color(0xFF606B81),
             accent = accent,
             onAccent = onAccent,
             accentPressed = lerp(accent, Color.Black, 0.18f),
@@ -145,7 +146,7 @@ fun sonnyPalette(dark: Boolean, accentTheme: AccentTheme): SonnyPalette {
 }
 
 internal val LocalSonnyPalette = staticCompositionLocalOf {
-    sonnyPalette(dark = true, accentTheme = AccentTheme.PINE)
+    sonnyPalette(dark = true, accentTheme = AccentTheme.AUTO)
 }
 
 /* ------------------------------------------------------------------ *

@@ -15,6 +15,9 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.ui.platform.LocalConfiguration
+import com.sonnyapp.theme.LocalSonnyPalette
 import androidx.compose.material3.Text
 import androidx.compose.ui.Alignment
 import androidx.compose.runtime.Composable
@@ -42,7 +45,7 @@ import kotlinx.coroutines.withContext
 /**
  * 网格单元格框架：设备页与已导入页共用同一套外观。
  *
- * 圆角 6dp、缝隙 3–4dp —— 把屏幕空间还给照片，装饰性边框只在选中时出现。
+ * 深色紧凑直角，浅色留白圆角 —— 把屏幕空间还给照片，装饰性边框只在选中时出现。
  */
 @Composable
 fun CellFrame(
@@ -54,12 +57,12 @@ fun CellFrame(
     Box(
         modifier
             .aspectRatio(1f)
-            .clip(RoundedCornerShape(6.dp))
+            .clip(photoShape())
             .background(Ink2)
             .border(
                 if (selected) 2.dp else 0.dp,
                 if (selected) Accent else Color.Transparent,
-                RoundedCornerShape(6.dp),
+                photoShape(),
             )
             .clickable(onClick = onClick),
         content = content,
@@ -110,14 +113,14 @@ private val thumbCache = object : LruCache<String, Bitmap>(16 * 1024 * 1024) {
 }
 
 private fun decodeThumb(resolver: android.content.ContentResolver, uri: Uri): Bitmap? = try {
-    val bytes = resolver.openInputStream(uri)?.use { it.readBytes() } ?: return null
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+    resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
     val opts = BitmapFactory.Options().apply {
         inSampleSize = sampleFor(bounds.outWidth, bounds.outHeight, 320)
         inPreferredConfig = Bitmap.Config.RGB_565
     }
-    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+    resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
 } catch (e: Exception) {
     null
 }
@@ -155,3 +158,16 @@ fun TopBarAction(
         Text(text, style = SonnyType.body, color = color)
     }
 }
+
+@Composable
+internal fun photoShape() = RoundedCornerShape(if (LocalSonnyPalette.current.dark) 0.dp else 10.dp)
+
+@Composable
+internal fun photoGap() = if (LocalSonnyPalette.current.dark) 2.dp else 6.dp
+
+@Composable
+internal fun photoGutter() = if (LocalSonnyPalette.current.dark) 8.dp else 12.dp
+
+@Composable
+internal fun photoColumns(): GridCells =
+    if (LocalConfiguration.current.screenWidthDp < 540) GridCells.Fixed(3) else GridCells.Adaptive(130.dp)

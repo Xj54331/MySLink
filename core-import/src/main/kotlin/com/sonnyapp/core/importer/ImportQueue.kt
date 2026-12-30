@@ -3,12 +3,14 @@ package com.sonnyapp.core.importer
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 
 /**
@@ -25,7 +27,7 @@ import kotlinx.coroutines.launch
  *
  * v2 的原则：
  *  1. **所有状态变更走同一把锁**（[lock]），锁内只做纯内存操作，绝不调用网络。
- *  2. **「领取」与「进入 RUNNING」合成一次原子转换**（[claimBatchLocked]），
+ *  2. **「领取」与「进入 RUNNING」合成一次原子转换**（[claimNextLocked]），
  *     一个任务在同一时刻只可能被一条执行链拥有。
  *  3. **每次执行带令牌**（任务 id + 批次 id + 第几次尝试）。进度回调与完成
  *     回调都要校验令牌，丢弃取消或重试后迟到的旧回调。
@@ -51,20 +53,82 @@ class ImportQueue(
 
     private val _tasks = MutableStateFlow<List<ImportTask>>(emptyList())
     val tasks: StateFlow<List<ImportTask>> = _tasks.asStateFlow()
+    private val _paused = MutableStateFlow(false)
+    val paused: StateFlow<Boolean> = _paused.asStateFlow()
+    private val _publishing = MutableStateFlow<Set<String>>(emptySet())
+    val publishing: StateFlow<Set<String>> = _publishing.asStateFlow()
 
     /** 保护 runner / epoch / _tasks 的全部读改写。锁内不做 I/O。 */
     private val lock = Any()
 
     private var runner: Job? = null
 
+    // 同一批次取消后立即重试时 id、batchId、attempt 都可能相同，用独立对象区分。
+    private class Slot(var owner: ImportTask, val epoch: Int, var job: Job? = null)
+    private val slots = mutableMapOf<String, Slot>()
+
     /** 会话纪元：cancelAll 递增，用来让旧排空循环立刻退出。 */
     private var epoch = 0
 
     /** 队列是否正在执行。 */
-    val isActive: Boolean get() = synchronized(lock) { runner?.isActive == true }
+    val isActive: Boolean get() = synchronized(lock) { runner?.isActive == true || _publishing.value.isNotEmpty() }
 
     /** 未完成任务数。 */
     val pendingCount: Int get() = _tasks.value.count { !it.isFinished }
+
+    /** 用真实响应长度修正相机目录的估算，忽略旧会话或旧尝试的回调。 */
+    fun declareLength(task: ImportTask, length: Long) = synchronized(lock) {
+        val slot = slots[task.id] ?: return@synchronized
+        if (slot.owner !== task || slot.epoch != epoch || length < 1L) return@synchronized
+        val list = _tasks.value
+        val index = list.indexOfFirst { it.id == task.id && it.state == ImportState.RUNNING }
+        if (index >= 0 && list[index].totalBytes != length && list[index].doneBytes <= length) {
+            _tasks.value = list.toMutableList().apply { set(index, list[index].copy(totalBytes = length)) }
+        }
+    }
+
+    /** 只接受该次 performer 收到的原对象，避免旧会话或同 id 重试越过发布边界。 */
+    fun beginPublish(task: ImportTask): Boolean = synchronized(lock) {
+        val slot = slots[task.id] ?: return false
+        if (slot.epoch != epoch || slot.owner !== task || slot.job?.isActive != true ||
+            task.id in _publishing.value || _tasks.value.none { it.id == task.id && it.state == ImportState.RUNNING }
+        ) return false
+        _publishing.value = _publishing.value + task.id
+        true
+    }
+
+    private fun endPublishLocked(id: String) {
+        if (id in _publishing.value) _publishing.value = _publishing.value - id
+    }
+
+    /** 只暂停领取，正在写入的照片正常收尾。恢复时由挂起的 worker 继续领取。 */
+    fun setPaused(paused: Boolean) {
+        synchronized(lock) {
+            _paused.value = paused && _tasks.value.any { !it.isFinished }
+        }
+    }
+
+    private fun releasePauseIfIdleLocked() {
+        if (_paused.value && _tasks.value.all { it.isFinished }) _paused.value = false
+    }
+
+    /** 只取消该项的子协程，不中止其所在通道。返回原任务供上层记录取消原因。 */
+    fun cancelItem(id: String, reason: String = "已取消"): ImportTask? {
+        val (task, job) = synchronized(lock) {
+            if (id in _publishing.value) return null
+            val list = _tasks.value.toMutableList()
+            val i = list.indexOfFirst { it.id == id && !it.isFinished }
+            if (i < 0) return null
+            val task = list[i]
+            val job = slots.remove(id)?.job
+            list[i] = task.copy(state = ImportState.FAILED, doneBytes = 0L, note = reason, retryable = true)
+            _tasks.value = list
+            releasePauseIfIdleLocked()
+            task to job
+        }
+        job?.cancel()
+        return task
+    }
 
     /**
      * 提交任务。队列中（QUEUED/RUNNING）已存在同 id 时跳过 —— 同一张图重复点下载是常见操作。
@@ -100,103 +164,124 @@ class ImportQueue(
         }
     }
 
-    /** 取消整个队列（未完成任务标 FAILED）。迟到的回调因令牌不匹配被丢弃。 */
-    fun cancelAll(reason: String = "已取消") {
-        synchronized(lock) {
+    /** 相机断开也不能打断本地发布。旧循环仅收尾，不再领取或重试。 */
+    fun cancelAll(reason: String = "已取消"): List<ImportTask> {
+        val jobs = mutableListOf<Job>()
+        val pending = synchronized(lock) {
+            val publishingIds = _publishing.value
+            val pending = _tasks.value.filter { !it.isFinished && it.id !in publishingIds }
             epoch++
-            runner?.cancel()
+            if (publishingIds.isEmpty()) {
+                runner?.let(jobs::add)
+                slots.clear()
+            } else {
+                for (task in pending) slots.remove(task.id)?.job?.let(jobs::add)
+            }
             runner = null
             _tasks.value = _tasks.value.map {
-                if (!it.isFinished) {
+                if (!it.isFinished && it.id !in publishingIds) {
                     it.copy(state = ImportState.FAILED, note = reason, retryable = true)
-                } else {
-                    it
-                }
+                } else it
             }
+            _paused.value = false
+            pending
         }
+        jobs.forEach { it.cancel() }
+        return pending
     }
 
     /** 清掉已结束的任务（UI 确认后调用）。 */
-    fun clearFinished() {
+    fun clearFinished(batchId: String? = null) {
         synchronized(lock) {
-            _tasks.value = _tasks.value.filterNot { it.isFinished }
+            _tasks.value = _tasks.value.filterNot { it.isFinished && (batchId == null || it.batchId == batchId) }
         }
     }
 
     // ------------------------------------------------------------ 排空循环
 
-    /**
-     * 每轮原子领取至多 N 个 QUEUED（N = 当前并发数），并发跑完后重新领取，
-     * 直到「领取为空」且「二次确认队列里真的没有 QUEUED」才退出。
-     *
-     * 为什么要二次确认：提交可能恰好发生在领取与退出之间。submit 持锁时看到
-     * runner 仍活跃就不会另起循环，所以退出前必须再看一眼，否则任务会成孤岛。
-     */
+    /** 每个通道完成一张就继续领取，慢图只占用自己的通道。 */
     private suspend fun drain(performer: Performer, e: Int) {
+        val workers = concurrencyProvider().coerceIn(1, 8)
         while (true) {
-            var cancelled = false
-            var exit = false
-            val batch = synchronized(lock) {
-                if (e != epoch) {
-                    cancelled = true
-                    emptyList()
-                } else {
-                    claimBatchLocked()
-                }
-            }
-            if (cancelled) return
-            if (batch.isEmpty()) {
-                synchronized(lock) {
-                    if (e != epoch) {
-                        cancelled = true
-                    } else if (_tasks.value.none { it.state == ImportState.QUEUED }) {
-                        runner = null
-                        exit = true
+            coroutineScope {
+                repeat(workers) {
+                    launch {
+                        while (true) {
+                            _paused.first { !it }
+                            val claim = synchronized(lock) {
+                                if (e != epoch) return@launch
+                                if (_paused.value) null else (claimNextLocked() ?: return@launch)
+                            } ?: continue
+                            executeInSlot(performer, claim, e)
+                        }
                     }
                 }
-                if (cancelled || exit) return
-                continue
             }
-            coroutineScope {
-                batch.map { claim -> async { execute(performer, claim, e) } }.awaitAll()
+            // 退出与新任务提交共用一把锁，避免最后一个通道退出时漏掉追加任务。
+            synchronized(lock) {
+                if (e != epoch) return
+                if (_tasks.value.none { it.state == ImportState.QUEUED }) {
+                    runner = null
+                    return
+                }
             }
         }
     }
 
-    /** 一次原子领取：把任务从 QUEUED 直接改成 RUNNING + attempts+1，返回令牌。 */
-    private fun claimBatchLocked(): List<Claim> {
-        val n = concurrencyProvider().coerceIn(1, 8)
-        val cur = _tasks.value
-        val next = cur.toMutableList()
-        val claims = ArrayList<Claim>(n)
-        for (i in next.indices) {
-            if (claims.size >= n) break
-            val t = next[i]
-            if (t.state != ImportState.QUEUED) continue
-            val attempt = t.attempts + 1
-            val updated = t.copy(state = ImportState.RUNNING, attempts = attempt, doneBytes = 0L)
-            next[i] = updated
-            claims.add(Claim(updated.id, updated.batchId, attempt, updated))
+    private fun claimNextLocked(): Claim? {
+        val tasks = _tasks.value
+        val index = tasks.indexOfFirst { it.state == ImportState.QUEUED }
+        if (index < 0) return null
+        val task = tasks[index]
+        val running = task.copy(state = ImportState.RUNNING, attempts = task.attempts + 1, doneBytes = 0L)
+        val slot = Slot(running, epoch)
+        slots[task.id] = slot
+        _tasks.value = tasks.toMutableList().apply { this[index] = running }
+        return Claim(running.id, running.batchId, running.attempts, running, epoch, slot)
+    }
+
+    private suspend fun executeInSlot(performer: Performer, claim: Claim, e: Int) {
+        try {
+            coroutineScope {
+                val child = coroutineContext.job
+                synchronized(lock) {
+                    if (slots[claim.id] !== claim.slot) return@coroutineScope
+                    claim.slot.job = child
+                }
+                execute(performer, claim, e)
+            }
+        } catch (ce: CancellationException) {
+            // cancelAll 取消的是父协程，必须传播；单项取消不影响后续领取。
+            currentCoroutineContext().ensureActive()
+            if (stillOwner(claim, e)) throw ce
+        } finally {
+            synchronized(lock) {
+                if (slots[claim.id] === claim.slot) {
+                    slots.remove(claim.id)
+                    endPublishLocked(claim.id)
+                }
+            }
         }
-        if (claims.isNotEmpty()) _tasks.value = next
-        return claims
     }
 
     private suspend fun execute(performer: Performer, initial: Claim, e: Int) {
         var claim = initial
         while (true) {
-            if (synchronized(lock) { e != epoch }) return
+            currentCoroutineContext().ensureActive()
+            if (!stillOwner(claim, e)) return
             val outcome = try {
-                performer.perform(claim.task) { bytes -> onProgress(claim, bytes) }
+                val attempt = claim
+                performer.perform(attempt.task) { bytes -> onProgress(attempt, bytes, e) }
             } catch (ce: CancellationException) {
-                // 取消必须向上传播，否则队列会在 cancelAll 之后继续空转。
-                throw ce
+                // 当下载器自己的超时作用域被取消，当前通道仍在运行，需要正常处理失败。
+                currentCoroutineContext().ensureActive()
+                ImportOutcome.Failure(ce.message ?: "传输中断", retryable = true)
             } catch (ex: Exception) {
                 ImportOutcome.Failure(ex.message ?: ex.javaClass.simpleName, retryable = true)
             }
 
             // 令牌校验：这次执行是否仍是该任务的最新一次？
-            if (!stillOwner(claim)) return
+            if (!stillOwner(claim, e)) return
 
             when (outcome) {
                 is ImportOutcome.Success -> {
@@ -207,7 +292,12 @@ class ImportQueue(
                     if (outcome.retryable && claim.attempt < maxAttempts) {
                         // 重试：同一执行链立刻再跑一次，换成新令牌；
                         // 期间的旧进度回调因 attempt 不匹配自动作废。
-                        val nextClaim = bumpAttempt(claim)
+                        val nextClaim = synchronized(lock) {
+                            if (e == epoch) bumpAttempt(claim) else {
+                                finishFailed(claim, outcome)
+                                null
+                            }
+                        }
                         if (nextClaim == null) return
                         claim = nextClaim
                         continue
@@ -219,7 +309,8 @@ class ImportQueue(
         }
     }
 
-    private fun stillOwner(claim: Claim): Boolean = synchronized(lock) {
+    private fun stillOwner(claim: Claim, e: Int): Boolean = synchronized(lock) {
+        if (e != epoch && claim.id !in _publishing.value) return false
         val i = indexOf(claim)
         i >= 0 && _tasks.value[i].attempts == claim.attempt
     }
@@ -229,14 +320,17 @@ class ImportQueue(
             val i = indexOf(claim)
             if (i < 0) return
             val t = _tasks.value[i]
-            if (t.attempts != claim.attempt) return
+            if (t.state != ImportState.RUNNING || t.attempts != claim.attempt) return
             val list = _tasks.value.toMutableList()
             list[i] = t.copy(
                 state = ImportState.DONE,
-                doneBytes = if (t.totalBytes > 0) t.totalBytes else outcome.bytes,
+                doneBytes = outcome.bytes,
+                totalBytes = outcome.bytes,
                 note = outcome.note.ifEmpty { humanSize(outcome.bytes) },
             )
             _tasks.value = list
+            endPublishLocked(claim.id)
+            releasePauseIfIdleLocked()
         }
     }
 
@@ -245,7 +339,7 @@ class ImportQueue(
             val i = indexOf(claim)
             if (i < 0) return
             val t = _tasks.value[i]
-            if (t.attempts != claim.attempt) return
+            if (t.state != ImportState.RUNNING || t.attempts != claim.attempt) return
             val list = _tasks.value.toMutableList()
             list[i] = t.copy(
                 state = ImportState.FAILED,
@@ -253,6 +347,8 @@ class ImportQueue(
                 retryable = outcome.retryable,
             )
             _tasks.value = list
+            endPublishLocked(claim.id)
+            releasePauseIfIdleLocked()
         }
     }
 
@@ -260,17 +356,26 @@ class ImportQueue(
         val i = indexOf(claim)
         if (i < 0) return@synchronized null
         val t = _tasks.value[i]
-        if (t.attempts != claim.attempt) return@synchronized null
+        if (t.state != ImportState.RUNNING || t.attempts != claim.attempt) return@synchronized null
         val attempt = t.attempts + 1
         val list = _tasks.value.toMutableList()
+        endPublishLocked(claim.id)
+        if (_paused.value) {
+            // 重试也算一次新调度，等待用户继续，保留已经消耗的尝试次数。
+            list[i] = t.copy(state = ImportState.QUEUED, doneBytes = 0L)
+            _tasks.value = list
+            return@synchronized null
+        }
         list[i] = t.copy(state = ImportState.RUNNING, attempts = attempt, doneBytes = 0L)
+        claim.slot.owner = list[i]
         _tasks.value = list
-        Claim(t.id, t.batchId, attempt, list[i])
+        Claim(t.id, t.batchId, attempt, list[i], epoch, claim.slot)
     }
 
     /** 令牌校验的进度写回：只有「同一任务 + 同一批次 + 同一尝试」才生效。 */
-    private fun onProgress(claim: Claim, bytes: Long) {
+    private fun onProgress(claim: Claim, bytes: Long, e: Int) {
         synchronized(lock) {
+            if (e != epoch) return
             val i = indexOf(claim)
             if (i < 0) return
             val t = _tasks.value[i]
@@ -283,6 +388,8 @@ class ImportQueue(
     }
 
     private fun indexOf(claim: Claim): Int {
+        if (slots[claim.id] !== claim.slot) return -1
+        if (claim.epoch != epoch && claim.id !in _publishing.value) return -1
         val list = _tasks.value
         for (i in list.indices) {
             val t = list[i]
@@ -297,6 +404,8 @@ class ImportQueue(
         val batchId: String,
         val attempt: Int,
         val task: ImportTask,
+        val epoch: Int,
+        val slot: Slot,
     )
 
     companion object {

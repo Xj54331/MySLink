@@ -12,6 +12,15 @@ import org.junit.Test
  * 不翻页的后果是超过 50 张的文件夹静默少图，用户只会看到前 50 张。
  */
 class DlnaPagingTest {
+    @Test
+    fun prematureEmptyPageIsNotACompleteFolder() {
+        val result = DlnaPaging.browseAll { start, _ ->
+            if (start == 0) DidlResult(listOf(item(1)), 1, 3) else DidlResult()
+        }
+        assertEquals(1, result.items.size)
+        assertEquals(true, result.failed)
+    }
+
 
     private fun item(i: Int): DlnaItem =
         DlnaItem(id = "p" + i, title = "DSC" + i.toString().padStart(5, '0') + ".JPG")

@@ -26,7 +26,6 @@ import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -49,8 +48,12 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.compose.foundation.Canvas
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.unit.sp
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.drawscope.rotate
+import androidx.compose.ui.geometry.Size
+import com.sonnyapp.theme.OkGreen
 import com.sonnyapp.core.dlna.DlnaItem
 import com.sonnyapp.core.importer.ImportState
 import com.sonnyapp.device.DeviceViewModel
@@ -71,7 +74,6 @@ import com.sonnyapp.theme.TextMid
 import com.sonnyapp.theme.ViewerCanvas
 import com.sonnyapp.theme.ViewerChip
 import com.sonnyapp.theme.ViewerText
-import com.sonnyapp.theme.ViewerTextDim
 import kotlinx.coroutines.delay
 
 /**
@@ -84,85 +86,90 @@ fun CameraScreen(
     vm: DeviceViewModel,
     onOpenSettings: () -> Unit = {},
     onOpenImportSheet: () -> Unit = {},
-    onGotoImported: () -> Unit = {},
+    onMonitor: () -> Unit,
+    onOpenBatch: (String) -> Unit,
 ) {
     val groups by vm.groups.collectAsState()
     val allFiles by vm.allFiles.collectAsState()
     val connected by vm.connected.collectAsState()
     val busy by vm.busy.collectAsState()
-    val filter by vm.filter.collectAsState()
+    val grid = androidx.compose.foundation.lazy.grid.rememberLazyGridState()
     val selected by vm.selected.collectAsState()
     val downloadedIds by vm.downloadedIds.collectAsState()
     val importProgress by vm.importProgress.collectAsState()
     val scan by vm.scan.collectAsState()
-    val failedDirs by vm.failedDirs.collectAsState()
-    val status by vm.status.collectAsState()
+
     val context = LocalContext.current
 
-    var selectMode by remember { mutableStateOf(false) }
+    val prefs = remember { context.getSharedPreferences("sonnyapp_ui", 0) }
+    var columns by remember { mutableStateOf(prefs.getInt("camera_columns", 3).coerceIn(2, 5)) }
+    var selectMode by remember { mutableStateOf(selected.isNotEmpty()) }
     var preview by remember { mutableStateOf<Pair<List<DlnaItem>, Int>?>(null) }
 
-    val showPane = !connected && groups.isEmpty()
+    LaunchedEffect(connected) {
+        if (!connected) {
+            selectMode = false
+            preview = null
+        }
+    }
+    val showPane = !connected
 
     if (showPane) {
         Column(Modifier.fillMaxSize().background(Ink0)) {
             TopBar(
-                title = "相机",
+                title = "SonnyLink",
                 subtitle = null,
                 onOpenSettings = onOpenSettings,
             )
-            ConnectPane(vm = vm, onGotoImported = onGotoImported)
+            ConnectPane(vm = vm, onMonitor = onMonitor, onOpenBatch = onOpenBatch)
         }
         return
     }
 
+    val gap = photoGap()
+    val gutter = photoGutter()
     Column(Modifier.fillMaxSize().background(Ink0)) {
         TopBar(
-            title = "相机",
-            onSelect = if (groups.isEmpty()) null else {
+            title = vm.deviceName.ifEmpty { "相机" },
+            onSelect = if (!connected || groups.isEmpty() || selectMode) null else {
                 {
                     selectMode = true
                 }
             },
             subtitle = when {
-                connected -> vm.deviceName.ifEmpty { status }
+                connected -> "已连接"
                 else -> "相机已断开 · 已导入的照片仍可查看"
             },
             subtitleColor = if (connected) TextLo else ErrorRed,
             onOpenSettings = onOpenSettings,
         )
 
+        CameraTools(vm, groups, grid, columns, {
+            columns = it
+            prefs.edit().putInt("camera_columns", it).apply()
+        }, onOpenImportSheet)
+        val visible = remember(groups) { groups.flatMap { it.items } }
         if (selectMode) {
-            SelectionHeader(
-                count = selected.size,
-                hidden = selected.count { id -> groups.none { g -> g.items.any { it.id == id } } },
-                onCancel = {
+            Row(Modifier.fillMaxWidth().padding(horizontal = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                TopBarAction("取消") {
                     selectMode = false
                     vm.clearSelection()
-                },
-            )
-        } else {
-            FilterRow(
-                filter = filter,
-                count = groups.sumOf { it.items.size },
-                onToggleFilter = {
-                    vm.setFilter(
-                        if (filter == FilterMode.ORIGINALS_ONLY) FilterMode.ALL
-                        else FilterMode.ORIGINALS_ONLY,
-                    )
-                },
-            )
-        }
-
-        if (!connected) {
-            DisconnectedBanner(onReconnect = { vm.detectOnCurrentNetwork() })
+                }
+                Spacer(Modifier.weight(1f))
+                if (visible.isNotEmpty()) {
+                    TopBarAction(if (visible.all { it.id in selected }) "取消全选" else "全选结果") {
+                        vm.toggleRange(visible)
+                    }
+                    TopBarAction("选未导入", color = Accent, onClick = vm::selectNewPhotos)
+                }
+            }
         }
 
         ScanBanner(
             reading = scan.reading,
             found = allFiles.size,
-            failed = scan.failedDirs,
-            onRetry = { if (failedDirs.isEmpty()) vm.retryFailedDirs() else vm.retryDir(failedDirs.first().id) },
+            failed = if (connected) scan.failedDirs else 0,
+            onRetry = vm::retryFailedDirs,
         )
 
         when {
@@ -193,13 +200,21 @@ fun CameraScreen(
                 }
             }
 
+            groups.isEmpty() && allFiles.isNotEmpty() -> {
+                Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                    Button(onClick = { vm.search(""); vm.setFilter(FilterMode.ALL) }) {
+                        Text("没有匹配项 · 清空筛选", style = SonnyType.body)
+                    }
+                }
+            }
+
             groups.isEmpty() -> {
                 Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        Text("卡内没有照片", style = SonnyType.body, color = TextHi)
+                        Text("没有可读取的影像", style = SonnyType.body, color = TextHi)
                         Spacer(Modifier.height(6.dp))
                         Text(
-                            "确认相机停留在「发送到智能手机」界面",
+                            if (vm.repository.wired) "请检查存储卡或选择包含照片、视频的文件夹" else "确认相机停留在「发送到智能手机」界面",
                             style = SonnyType.aux, color = TextLo,
                         )
                         Spacer(Modifier.height(12.dp))
@@ -212,14 +227,15 @@ fun CameraScreen(
 
             else -> {
                 LazyVerticalGrid(
-                    columns = GridCells.Adaptive(minSize = 104.dp),
+                    columns = GridCells.Fixed(columns),
+                    state = grid,
                     modifier = Modifier.weight(1f),
                     contentPadding = PaddingValues(
-                        start = 16.dp, end = 16.dp, top = 4.dp,
+                        start = gutter, end = gutter, top = 0.dp,
                         bottom = if (selectMode) 96.dp else 24.dp,
                     ),
-                    horizontalArrangement = Arrangement.spacedBy(3.dp),
-                    verticalArrangement = Arrangement.spacedBy(3.dp),
+                    horizontalArrangement = Arrangement.spacedBy(gap),
+                    verticalArrangement = Arrangement.spacedBy(gap),
                 ) {
                     for (g in groups) {
                         item(span = { GridItemSpan(maxLineSpan) }, key = "h" + g.date) {
@@ -231,9 +247,19 @@ fun CameraScreen(
                                 Text(g.label, style = SonnyType.sectionTitle, color = TextHi)
                                 Spacer(Modifier.size(8.dp))
                                 Text(
-                                    "${g.items.size} 张",
+                                    "${g.items.size} 项",
                                     style = SonnyType.meta, color = TextLo,
                                 )
+                                Spacer(Modifier.weight(1f))
+                                val day = if (selectMode) g.items else g.items.filterNot { it.id in downloadedIds }
+                                if (day.isNotEmpty()) {
+                                    Text(if (!selectMode) "选择未导入" else if (day.all { it.id in selected }) "取消当天" else "全选当天",
+                                        style = SonnyType.aux, color = Accent,
+                                        modifier = Modifier.clickable {
+                                            selectMode = true
+                                            vm.toggleRange(day)
+                                        }.padding(horizontal = 6.dp, vertical = 10.dp))
+                                }
                             }
                         }
                         items(g.items, key = { it.id }) { item ->
@@ -241,18 +267,19 @@ fun CameraScreen(
                                 item = item,
                                 vm = vm,
                                 selected = selectMode && item.id in selected,
-                                selectOrder = selected.indexOf(item.id) + 1,
                                 downloaded = item.id in downloadedIds,
                                 importTask = importProgress[item.id],
                                 onClick = {
+                                    if (!connected) return@DeviceCell
                                     if (selectMode) {
                                         vm.toggle(item.id)
                                     } else {
-                                        val list = groups.flatMap { it.items }
+                                        val list = visible
                                         preview = list to list.indexOfFirst { it.id == item.id }
                                     }
                                 },
                                 onLongClick = {
+                                    if (!connected) return@DeviceCell
                                     if (!selectMode) {
                                         selectMode = true
                                         vm.toggle(item.id)
@@ -267,7 +294,7 @@ fun CameraScreen(
     }
 
     // 多选底栏：CameraScreen 的根是 Box 的子节点，必须自己对齐到底部
-    if (selectMode) {
+    if (selectMode && connected) {
         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.BottomCenter) {
         Row(
             Modifier.fillMaxWidth().background(Ink1)
@@ -277,15 +304,17 @@ fun CameraScreen(
             Column(Modifier.weight(1f)) {
                 val selItems = vm.selectedItems()
                 Text(
-                    if (selItems.isEmpty()) "点按照片选择"
-                    else "已选 ${selItems.size} 张 · " +
+                    if (selItems.isEmpty()) "点按文件选择"
+                    else "已选 ${selItems.size} 项 · " +
                         DeviceViewModel.humanSize(selItems.sumOf { it.originalSize.coerceAtLeast(0) }),
                     style = SonnyType.body, color = TextHi,
                 )
-                if (selItems.any { it.isRaw }) {
+                val hidden = selected.size - groups.sumOf { g -> g.items.count { it.id in selected } }
+                if (hidden > 0) Text("含筛选外 $hidden 项", style = SonnyType.meta, color = Accent)
+                if (selItems.any { it.isRaw && !it.canDownloadOriginal }) {
                     Spacer(Modifier.height(2.dp))
                     Text(
-                        "RAW 会保存为 JPEG 预览（_预览.jpg）",
+                        "无原件的 RAW 仅保存 JPEG 预览",
                         style = SonnyType.meta, color = TextLo,
                     )
                 }
@@ -295,7 +324,7 @@ fun CameraScreen(
                 onClick = {
                     val out = vm.enqueueSelected()
                     if (out.accepted == 0) {
-                        Toast.makeText(context, "所选照片均已导入过", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(context, "所选文件已导入或已在队列中", Toast.LENGTH_SHORT).show()
                     } else {
                         selectMode = false
                         onOpenImportSheet()
@@ -306,7 +335,7 @@ fun CameraScreen(
                 modifier = Modifier.height(48.dp),
             ) {
                 Text(
-                    if (selected.isEmpty()) "导入" else "导入 ${selected.size} 张",
+                    if (selected.isEmpty()) "导入" else "导入 ${selected.size} 项",
                     style = SonnyType.body,
                 )
             }
@@ -357,24 +386,50 @@ private fun TopBar(
         Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp, top = 8.dp, bottom = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
+        if (subtitle == null) {
+            ApertureMark()
+            Spacer(Modifier.width(10.dp))
+        }
         Column(Modifier.weight(1f)) {
-            Text(title, style = SonnyType.pageTitle, color = TextHi)
+            Text(title, style = SonnyType.pageTitle, color = TextHi, maxLines = 1, overflow = TextOverflow.Ellipsis)
             if (subtitle != null) {
                 Spacer(Modifier.height(2.dp))
-                Text(
-                    subtitle, style = SonnyType.meta, color = subtitleColor,
-                    maxLines = 1, overflow = TextOverflow.Ellipsis,
-                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Spacer(Modifier.size(9.dp).background(if (subtitleColor == ErrorRed) ErrorRed else OkGreen, CircleShape))
+                    Spacer(Modifier.width(6.dp))
+                    Text(subtitle, style = SonnyType.aux, color = subtitleColor,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
             }
         }
         if (onSelect != null) {
             TopBarAction("选择", color = Accent, onClick = onSelect)
         }
         Box(
-            Modifier.size(48.dp).clip(CircleShape).clickable { onOpenSettings() },
+            Modifier.size(48.dp).clip(CircleShape).semantics { contentDescription = "设置" }.clickable { onOpenSettings() },
             contentAlignment = Alignment.Center,
         ) {
             SettingsIcon()
+        }
+    }
+}
+
+@Composable
+private fun ApertureMark() {
+    val tint = Accent
+    Canvas(Modifier.size(36.dp)) {
+        val w = size.width
+        val pivot = Offset(w * 0.42f, w * 0.58f)
+        val blade = Path().apply {
+            moveTo(pivot.x - w * .33f, pivot.y - w * .19f)
+            quadraticTo(pivot.x - w * .23f, pivot.y - w * .39f, pivot.x, pivot.y - w * .38f)
+            lineTo(pivot.x - w * .16f, pivot.y - w * .025f)
+            close()
+        }
+        repeat(6) { rotate(it * 60f, pivot) { drawPath(blade, tint) } }
+        for (r in listOf(.15f, .26f)) {
+            drawArc(tint, -78f, 66f, false, Offset(w * (.71f - r), w * (.29f - r)),
+                Size(w * r * 2, w * r * 2), style = Stroke(w * .06f))
         }
     }
 }
@@ -393,61 +448,6 @@ private fun SettingsIcon() {
             val cy = center.y + (size.width * 0.38f) * kotlin.math.sin(a).toFloat()
             drawCircle(color, radius = size.width * 0.045f, center = Offset(cx, cy))
         }
-    }
-}
-
-@Composable
-private fun SelectionHeader(count: Int, hidden: Int, onCancel: () -> Unit) {
-    Row(
-        Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        TopBarAction("取消", onClick = onCancel)
-        Spacer(Modifier.weight(1f))
-        Text(
-            if (hidden > 0) "已选 $count 张（含筛选外 $hidden 张）" else "已选 $count 张",
-            style = SonnyType.body, color = Accent,
-        )
-    }
-}
-
-@Composable
-private fun FilterRow(filter: FilterMode, count: Int, onToggleFilter: () -> Unit) {
-    Row(
-        Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Text(
-            if (filter == FilterMode.ORIGINALS_ONLY) "仅原图" else "全部（含 RAW 预览）",
-            style = SonnyType.meta,
-            color = if (filter == FilterMode.ORIGINALS_ONLY) OnAccent else TextMid,
-            modifier = Modifier
-                .clip(RoundedCornerShape(50))
-                .background(if (filter == FilterMode.ORIGINALS_ONLY) Accent else Ink1)
-                .clickable { onToggleFilter() }
-                .padding(horizontal = 12.dp, vertical = 6.dp),
-        )
-        Spacer(Modifier.weight(1f))
-        Text("$count 张", style = SonnyType.meta, color = TextLo)
-    }
-}
-
-@Composable
-private fun DisconnectedBanner(onReconnect: () -> Unit) {
-    Row(
-        Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)
-            .clip(RoundedCornerShape(12.dp)).background(Ink1)
-            .padding(horizontal = 12.dp, vertical = 10.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Column(Modifier.weight(1f)) {
-            Text("相机已断开", style = SonnyType.body, color = TextHi)
-            Text(
-                "当前网格来自已缓存的缩略图",
-                style = SonnyType.meta, color = TextLo,
-            )
-        }
-        TopBarAction("重新连接", color = Accent, onClick = onReconnect)
     }
 }
 
@@ -486,7 +486,7 @@ private fun ScanBanner(
 }
 
 /**
- * 网格单元：缩略图三级缓存 + RAW 角标 + 已导入标识 + 导入进度环 + 选中序号。
+ * 网格单元：缩略图三级缓存 + RAW 角标 + 已导入标识 + 导入进度环 + 选中标记。
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -494,14 +494,13 @@ private fun DeviceCell(
     item: DlnaItem,
     vm: DeviceViewModel,
     selected: Boolean,
-    selectOrder: Int,
     downloaded: Boolean,
     importTask: com.sonnyapp.core.importer.ImportTask?,
     onClick: () -> Unit,
     onLongClick: () -> Unit,
 ) {
-    var bmp by remember(item.id) { mutableStateOf(vm.peekThumb(item.id)) }
-    LaunchedEffect(item.id) {
+    var bmp by remember(item) { mutableStateOf(vm.peekThumb(item.id)) }
+    LaunchedEffect(item) {
         if (bmp != null) return@LaunchedEffect
         delay(90)
         bmp = vm.loadThumb(item)
@@ -510,12 +509,12 @@ private fun DeviceCell(
     Box(
         Modifier
             .aspectRatio(1f)
-            .clip(RoundedCornerShape(6.dp))
+            .clip(photoShape())
             .background(Ink2)
             .border(
                 if (selected) 2.dp else 0.dp,
                 if (selected) Accent else Color.Transparent,
-                RoundedCornerShape(6.dp),
+                photoShape(),
             )
             .combinedClickable(onClick = onClick, onLongClick = onLongClick),
     ) {
@@ -529,35 +528,19 @@ private fun DeviceCell(
             )
         }
 
-        // 底部信息：只有文件名与规格，图本身是主角
-        Column(
-            Modifier.align(Alignment.BottomStart).fillMaxWidth()
-                .background(ViewerCanvas.copy(alpha = 0.62f))
-                .padding(horizontal = 5.dp, vertical = 3.dp),
-        ) {
-            Text(
-                item.title,
-                style = SonnyType.cellMeta, color = ViewerText, maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            Text(
-                if (item.canDownloadOriginal) {
-                    DeviceViewModel.humanSize(item.originalSize)
-                } else {
-                    "RAW · JPEG 预览"
-                },
-                style = SonnyType.cellMeta, color = ViewerTextDim, maxLines = 1,
-            )
+        if (b == null) {
+            Text(item.title, style = SonnyType.cellMeta, color = TextMid, maxLines = 1,
+                overflow = TextOverflow.Ellipsis, modifier = Modifier.align(Alignment.Center).padding(6.dp))
         }
 
-        if (item.isRaw) {
+        if (item.isRaw || item.isVideo) {
             Box(
                 Modifier.align(Alignment.TopStart).padding(4.dp)
                     .clip(RoundedCornerShape(4.dp))
                     .background(ViewerCanvas.copy(alpha = 0.8f))
                     .padding(horizontal = 4.dp, vertical = 1.dp),
             ) {
-                Text("RAW", style = SonnyType.cellMeta, color = ViewerText)
+                Text(if (item.isVideo) "▶ " + item.extension else if (item.canDownloadOriginal) "RAW" else "RAW 预览", style = SonnyType.cellMeta, color = ViewerText)
             }
         }
 
@@ -584,18 +567,18 @@ private fun DeviceCell(
             }
         }
 
-        // 选中：序号 + 描边；已导入：中性底 + 勾（两者绝不共用同一形状）
+        // 选中：勾选 + 描边；已导入：中性底 + 文字（两者绝不共用同一形状）
         when {
             selected -> Box(
-                Modifier.align(Alignment.TopEnd).padding(4.dp).size(20.dp)
+                Modifier.align(Alignment.TopEnd).padding(6.dp).size(24.dp).border(1.dp, Color.White, CircleShape)
                     .background(Accent, CircleShape),
                 contentAlignment = Alignment.Center,
             ) {
-                Text(
-                    "$selectOrder",
-                    style = SonnyType.cellMeta,
-                    color = OnAccent,
-                )
+                Canvas(Modifier.size(16.dp).semantics { contentDescription = "已选择" }) {
+                    val w = size.width
+                    drawLine(Color.White, Offset(.14f*w, .5f*w), Offset(.41f*w, .77f*w), 2.dp.toPx())
+                    drawLine(Color.White, Offset(.38f*w, .77f*w), Offset(.87f*w, .21f*w), 2.dp.toPx())
+                }
             }
 
             downloaded -> Box(
@@ -607,35 +590,6 @@ private fun DeviceCell(
                 Text("已导入", style = SonnyType.cellMeta, color = ViewerText)
             }
         }
-    }
-}
-
-/** 悬浮导入进度胶囊。 */
-@Composable
-fun ImportPill(
-    done: Int,
-    total: Int,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    Row(
-        modifier
-            .clip(RoundedCornerShape(50))
-            .background(Ink2)
-            .border(1.dp, Accent.copy(alpha = 0.4f), RoundedCornerShape(50))
-            .clickable(onClick = onClick)
-            .padding(horizontal = 16.dp, vertical = 10.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        CircularProgressIndicator(
-            modifier = Modifier.size(14.dp),
-            color = Accent, strokeWidth = 2.dp,
-        )
-        Spacer(Modifier.width(8.dp))
-        Text(
-            "导入中 $done/$total",
-            style = SonnyType.body, color = Accent,
-        )
     }
 }
 

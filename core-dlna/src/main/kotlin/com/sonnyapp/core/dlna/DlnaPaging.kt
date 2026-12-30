@@ -41,6 +41,7 @@ object DlnaPaging {
         var startIndex = 0
         var totalMatches = 0
         var pages = 0
+        var reachedEnd = false
         var failed = false
         var error: String? = null
         while (pages < maxPages) {
@@ -56,10 +57,21 @@ object DlnaPaging {
             items.addAll(page.items)
 
             val advance = if (page.numberReturned > 0) page.numberReturned else page.items.size
-            if (advance <= 0) break
+            if (advance <= 0) {
+                reachedEnd = true
+                if (startIndex < totalMatches) {
+                    failed = true
+                    error = "相机提前结束分页（$startIndex / $totalMatches）"
+                }
+                break
+            }
             startIndex += advance
             // 只有服务器报了总数才据此收尾；报 0 时靠「下一页为空」结束
             if (totalMatches > 0 && startIndex >= totalMatches) break
+        }
+        if (!failed && !reachedEnd && pages == maxPages && (totalMatches == 0 || startIndex < totalMatches)) {
+            failed = true
+            error = "已达到目录分页上限"
         }
         return DidlResult(
             items = items,

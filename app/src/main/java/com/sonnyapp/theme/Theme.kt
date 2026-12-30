@@ -24,7 +24,7 @@ import androidx.core.view.WindowCompat
 @Composable
 fun SonnyAppTheme(
     mode: ThemeMode = ThemeMode.SYSTEM,
-    accent: AccentTheme = AccentTheme.PINE,
+    accent: AccentTheme = AccentTheme.AUTO,
     content: @Composable () -> Unit,
 ) {
     val dark = when (mode) {

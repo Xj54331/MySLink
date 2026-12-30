@@ -1,196 +1,208 @@
 package com.sonnyapp.album
 
+import android.app.PendingIntent
 import android.content.ContentUris
-import android.content.ContentValues
 import android.content.Context
 import android.database.ContentObserver
 import android.net.Uri
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.util.Log
+import com.sonnyapp.core.importer.ImportBatch
+import com.sonnyapp.core.importer.ImportRecord
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
-import java.io.File
 
-/**
- * 相册仓库：查询本 App 导入到系统相册的照片（Pictures/SonnyLink）。
- *
- * ## ADR-1：MediaStore 是唯一事实源
- *
- *  不建私有数据库 —— 写入端本来就落 MediaStore（系统相册天然同步、免存储权限、
- *  卸载不丢照片），这里只做查询端。查自己的贡献文件在 API 29+ **零权限**。
- *
- * ## 分组依据
- *
- *  优先 DATE_TAKEN（导入时已从 EXIF 回填）；没有就退 DATE_ADDED。
- *  RAW 的转码预览以 `_预览.jpg` 命名，isPreview 由文件名判定。
- */
-class AlbumRepository(private val context: Context) {
+/** 可浏览条目。拍摄时间优先用相机记录，防止系统在导入时重写 DATE_TAKEN。 */
+internal data class LocalPhoto(
+    val key: String,
+    val name: String,
+    val dateMillis: Long,
+    val importedAt: Long,
+    val size: Long,
+    val mime: String,
+    val width: Int = 0,
+    val height: Int = 0,
+    val isPreview: Boolean = false,
+    val document: Boolean = false,
+    val duration: Long = 0,
+) {
+    val uri: Uri get() = Uri.parse(key)
+    val video = mime.startsWith("video/")
+    val raw = !isPreview && mime.startsWith("image/x-")
+    val proxy = video && name.contains("_proxy_", ignoreCase = true)
 
-    data class LocalPhoto(
-        val id: Long,
-        val uri: Uri,
-        val name: String,
-        val dateMillis: Long,
-        val size: Long,
-        val width: Int,
-        val height: Int,
-        val path: String?,
-        val isPreview: Boolean,
-    ) {
-        /** 区域解码需要文件路径；SAF/异常情况下为 null（调用方回退整图解码）。 */
-        val filePath: String? get() = path?.let { if (File(it).canRead()) it else null }
+    fun matches(filter: AlbumFilter) = when (filter) {
+        AlbumFilter.ALL -> true
+        AlbumFilter.PHOTO -> !raw && !video
+        AlbumFilter.RAW -> raw
+        AlbumFilter.VIDEO -> video
+        AlbumFilter.PREVIEW -> isPreview
+        AlbumFilter.PROXY -> proxy
+    }
+}
+
+internal fun ImportRecord.asLocalPhoto() = LocalPhoto(
+    key = uri,
+    name = title,
+    dateMillis = takenAt.takeIf { it > 0 } ?: importedAt,
+    importedAt = importedAt,
+    size = bytes.coerceAtLeast(0),
+    mime = if (isPreview) "image/jpeg" else mediaMime(title, null),
+    isPreview = isPreview,
+    document = !uri.startsWith("content://media/"),
+)
+
+/** 只以保存 URI 关联记录。缺失文件保留在批次详情以提示用户，不能借同名文件补齐。 */
+internal fun ImportBatch.localItems(available: Map<String, LocalPhoto>): List<LocalPhoto> =
+    records.asSequence().filter { it.ok && it.uri.startsWith("content://") }.distinctBy { it.uri }
+        .map { available[it.uri] ?: it.asLocalPhoto() }.toList()
+
+internal data class AlbumSnapshot(
+    val photos: List<LocalPhoto> = emptyList(),
+    val warning: String? = null,
+)
+
+internal class AlbumRepository(private val context: Context) {
+    private val resolver = context.contentResolver
+    private val images = MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+    private val videos = MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+
+    // 每个源独立刷新。单个提供方暂时不可用时保留它的缓存，不影响其他目录。
+    private val lastGood = mutableMapOf<Uri, List<LocalPhoto>>()
+
+    fun query(batches: List<ImportBatch>): AlbumSnapshot {
+        val records = batches.asSequence().flatMap { it.records.asSequence() }
+            .filter { it.ok && it.uri.startsWith("content://") }.distinctBy { it.uri }
+            .associateBy { it.uri }
+        val failed = mutableSetOf<String>()
+        val all = LinkedHashMap<String, LocalPhoto>()
+        val active = mutableSetOf<Uri>()
+        fun load(source: Uri, label: String, reader: () -> List<LocalPhoto>) {
+            active.add(source)
+            try {
+                lastGood[source] = reader()
+            } catch (e: Exception) {
+                Log.w("AlbumRepository", "$label 读取失败：${e.javaClass.simpleName}")
+                failed.add(label)
+            }
+            for (photo in lastGood[source].orEmpty()) {
+                if (!photo.document || photo.key in records) all[photo.key] = photo
+            }
+        }
+        load(images, "图片") { queryMedia(images, "Pictures/SonnyLink", records) }
+        load(videos, "视频") { queryMedia(videos, "Movies/SonnyLink", records) }
+
+        // 只扫描有成功记录的树，按文档 ID 白名单读取。一次批量查询代替 N 个跨进程调用。
+        val documents = records.values.filterNot { it.uri.startsWith("content://media/") }
+        val trees = documents.groupBy { record ->
+            runCatching {
+                val uri = Uri.parse(record.uri)
+                DocumentsContract.buildChildDocumentsUriUsingTree(
+                    uri, DocumentsContract.getTreeDocumentId(uri),
+                )
+            }.getOrNull()
+        }
+        for ((tree, members) in trees) {
+            if (tree == null) {
+                failed.add("自选目录")
+                continue
+            }
+            load(tree, "自选目录") { queryDocuments(tree, members) }
+        }
+        lastGood.keys.retainAll(active)
+        val warning = if (failed.isEmpty()) null
+        else failed.joinToString("、") + "读取失败，请检查目录授权后重试"
+        return AlbumSnapshot(all.values.toList(), warning)
     }
 
-    private val collection: Uri = MediaStore.Images.Media.EXTERNAL_CONTENT_URI
-
-    /** 查询全部导入的照片（新 -> 旧）。 */
-    fun query(): List<LocalPhoto> {
+    private fun queryMedia(
+        collection: Uri,
+        folder: String,
+        records: Map<String, ImportRecord>,
+    ): List<LocalPhoto> {
         val projection = arrayOf(
-            MediaStore.MediaColumns._ID,
-            MediaStore.MediaColumns.DISPLAY_NAME,
-            MediaStore.MediaColumns.DATE_TAKEN,
-            MediaStore.MediaColumns.DATE_ADDED,
-            MediaStore.MediaColumns.SIZE,
-            MediaStore.MediaColumns.WIDTH,
-            MediaStore.MediaColumns.HEIGHT,
-            MediaStore.MediaColumns.DATA,
-        )
-        Log.i(TAG, "query() begin, RELATIVE_PATH sel=LIKE 'Pictures/SonnyLink%'")
+            MediaStore.MediaColumns._ID, MediaStore.MediaColumns.DISPLAY_NAME,
+            MediaStore.MediaColumns.DATE_TAKEN, MediaStore.MediaColumns.DATE_ADDED,
+            MediaStore.MediaColumns.SIZE, MediaStore.MediaColumns.WIDTH,
+            MediaStore.MediaColumns.HEIGHT, MediaStore.MediaColumns.MIME_TYPE,
+        ) + (if (collection == videos) arrayOf(MediaStore.MediaColumns.DURATION) else emptyArray())
+        val path = MediaStore.MediaColumns.RELATIVE_PATH
+        val selection = "($path = ? OR $path LIKE ?) AND ${MediaStore.MediaColumns.IS_PENDING}=0"
         val out = ArrayList<LocalPhoto>()
-        try {
-            context.contentResolver.query(
-                collection,
-                projection,
-                "${MediaStore.MediaColumns.RELATIVE_PATH} LIKE ?",
-                arrayOf("Pictures/SonnyLink%"),
-                "${MediaStore.MediaColumns.DATE_ADDED} DESC",
-            )?.use { c ->
-                val idIdx = c.getColumnIndexOrThrow(MediaStore.MediaColumns._ID)
-                val nameIdx = c.getColumnIndexOrThrow(MediaStore.MediaColumns.DISPLAY_NAME)
-                val takenIdx = c.getColumnIndexOrThrow(MediaStore.MediaColumns.DATE_TAKEN)
-                val addedIdx = c.getColumnIndexOrThrow(MediaStore.MediaColumns.DATE_ADDED)
-                val sizeIdx = c.getColumnIndexOrThrow(MediaStore.MediaColumns.SIZE)
-                val wIdx = c.getColumnIndexOrThrow(MediaStore.MediaColumns.WIDTH)
-                val hIdx = c.getColumnIndexOrThrow(MediaStore.MediaColumns.HEIGHT)
-                val pathIdx = c.getColumnIndexOrThrow(MediaStore.MediaColumns.DATA)
-                while (c.moveToNext()) {
-                    val taken = c.getLong(takenIdx).takeIf { it > 0 }
-                        ?: c.getLong(addedIdx) * 1000
-                    val name = c.getString(nameIdx) ?: continue
-                    out.add(
-                        LocalPhoto(
-                            id = c.getLong(idIdx),
-                            uri = ContentUris.withAppendedId(collection, c.getLong(idIdx)),
-                            name = name,
-                            dateMillis = taken,
-                            size = c.getLong(sizeIdx),
-                            width = c.getInt(wIdx),
-                            height = c.getInt(hIdx),
-                            path = c.getString(pathIdx),
-                            isPreview = name.contains("_预览"),
-                        ),
-                    )
-                }
+        val cursor = checkNotNull(resolver.query(
+            collection, projection, selection, arrayOf(folder, "$folder/%"), null,
+        ))
+        cursor.use { c ->
+            while (c.moveToNext()) {
+                val key = ContentUris.withAppendedId(collection, c.getLong(0)).toString()
+                val record = records[key]
+                val name = c.getString(1) ?: continue
+                val saved = record?.importedAt?.takeIf { it > 0 } ?: c.getLong(3) * 1000
+                val taken = record?.takenAt?.takeIf { it > 0 } ?: c.getLong(2).takeIf { it > 0 } ?: saved
+                out += LocalPhoto(
+                    key = key, name = name, dateMillis = taken, importedAt = saved,
+                    size = c.getLong(4).coerceAtLeast(0), width = c.getInt(5), height = c.getInt(6),
+                    mime = mediaMime(name, c.getString(7)),
+                    isPreview = record?.isPreview == true || name.contains("_预览"),
+                    duration = if (collection == videos) c.getLong(8) else 0,
+                )
             }
-        } catch (e: Exception) {
-            Log.w(TAG, "查询相册失败: " + e.message)
         }
-        Log.i(TAG, "query() -> " + out.size + " 张")
         return out
     }
 
-    /** ContentObserver -> 刷新信号（任一媒体变化触发一次）。 */
-    fun observe(): Flow<Unit> = callbackFlow {
-        val handler = Handler(Looper.getMainLooper())
-        var lastAt = 0L
-        val observer = object : ContentObserver(handler) {
-            override fun onChange(selfChange: Boolean) {
-                val now = System.currentTimeMillis()
-                if (now - lastAt < 500) return // 去抖：批量导入完成会连发
-                lastAt = now
-                trySend(Unit)
+    private fun queryDocuments(tree: Uri, records: List<ImportRecord>): List<LocalPhoto> {
+        val expected = records.associateBy { DocumentsContract.getDocumentId(Uri.parse(it.uri)) }
+        val columns = arrayOf(
+            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+            DocumentsContract.Document.COLUMN_SIZE,
+            DocumentsContract.Document.COLUMN_MIME_TYPE,
+        )
+        val out = ArrayList<LocalPhoto>()
+        checkNotNull(resolver.query(tree, columns, null, null, null)).use { c ->
+            while (c.moveToNext()) {
+                val record = expected[c.getString(0)] ?: continue
+                val name = c.getString(1) ?: record.title
+                out += record.asLocalPhoto().copy(
+                    name = name, size = if (c.isNull(2)) record.bytes.coerceAtLeast(0) else c.getLong(2),
+                    mime = mediaMime(name, c.getString(3)),
+                )
             }
         }
-        context.contentResolver.registerContentObserver(collection, true, observer)
-        awaitClose {
-            try { context.contentResolver.unregisterContentObserver(observer) } catch (e: Exception) { }
+        return out
+    }
+
+    fun observe(): Flow<Unit> = callbackFlow {
+        val observer = object : ContentObserver(Handler(Looper.getMainLooper())) {
+            override fun onChange(selfChange: Boolean) { trySend(Unit) }
         }
-    }
-
-    /**
-     * 移至系统回收站。
-     *
-     * 自己导入的文件（own contribution）可以直接删；但 App 卸载重装后归属变化，
-     * 此时需要走 [MediaStore.createTrashRequest] 的系统确认流 —— 这里统一走确认流，
-     * 语义安全且任何归属状态都能工作。
-     */
-    /**
-     * 系统回收站请求。
-     *
-     * **注意**：`MediaStore.createTrashRequest` 返回的是 [android.app.PendingIntent]
-     * （不是 Intent），调用 `send()` 后系统弹确认框、确认即移入回收站。
-     * 自己导入的文件（own contribution）可以直接删；但 App 卸载重装后归属变化，
-     * 走系统确认流在任何归属状态下都能工作。
-     *
-     * @return 可发送的 PendingIntent；API 29 或失败返回 null（调用方回退直接删除）。
-     */
-    fun trashRequest(photo: LocalPhoto): android.app.PendingIntent? = try {
-        if (android.os.Build.VERSION.SDK_INT >= 30) {
-            // 第三参数：false 在部分 ROM 上会被解释成「移出回收站」，
-            // 用 true 才是移入。是否真的生效由 [exists] 事后核实。
-            MediaStore.createTrashRequest(context.contentResolver, listOf(photo.uri), true)
-        } else {
-            null
+        for (source in listOf(images, videos)) {
+            runCatching { resolver.registerContentObserver(source, true, observer) }
         }
-    } catch (e: Exception) {
-        Log.w(TAG, "createTrashRequest 失败: " + e.message)
-        null
+        awaitClose { runCatching { resolver.unregisterContentObserver(observer) } }
     }
 
-    /**
-     * 该 URI 是否还存在。
-     *
-     * 系统回收站请求返回 OK 之后用它核实：有的 ROM（含部分模拟器镜像）
-     * 弹了确认框却没有真正把条目移进回收站，此时不能假装删掉了。
-     */
-    fun exists(uri: Uri): Boolean = try {
-        context.contentResolver.query(
-            uri, arrayOf(MediaStore.MediaColumns._ID), null, null, null,
-        )?.use { it.count > 0 } ?: false
-    } catch (e: Exception) {
-        false
+    fun trashRequest(photo: LocalPhoto): PendingIntent? {
+        if (Build.VERSION.SDK_INT < 30 || photo.document) return null
+        return runCatching { MediaStore.createTrashRequest(resolver, listOf(photo.uri), true) }.getOrNull()
     }
 
-    /** 直接删除（trashIntent 不可用时的回退；对自己的贡献文件有效）。 */
-    fun delete(photo: LocalPhoto): Boolean = try {
-        context.contentResolver.delete(photo.uri, null, null) > 0
-    } catch (e: Exception) {
-        false
-    }
+    /** 系统回收站确认后再次核实，查询失败保留记录，不擅自升级为永久删除。 */
+    fun isTrashed(photo: LocalPhoto): Boolean = runCatching {
+        if (Build.VERSION.SDK_INT < 30 || photo.document) return false
+        resolver.query(photo.uri, arrayOf(MediaStore.MediaColumns.IS_TRASHED), null, null, null)
+            ?.use { !it.moveToFirst() || it.getInt(0) == 1 } == true
+    }.getOrDefault(false)
 
-    /** 启动清理：删除本目录下残留的 IS_PENDING 半成品（进程被杀留下的）。 */
-    fun cleanupPending() {
-        try {
-            val n = context.contentResolver.delete(
-                collection,
-                "${MediaStore.MediaColumns.RELATIVE_PATH} LIKE ? AND " +
-                    "${MediaStore.MediaColumns.IS_PENDING}=1",
-                arrayOf("Pictures/SonnyLink%"),
-            )
-            if (n > 0) Log.i(TAG, "相册清理残留 pending $n 条")
-        } catch (e: Exception) {
-            Log.w(TAG, "清理 pending 失败: " + e.message)
-        }
-    }
-
-    /** 占用空间统计。 */
-    fun stats(photos: List<LocalPhoto>): Pair<Int, Long> =
-        photos.size to photos.sumOf { it.size }
-
-    companion object {
-        private const val TAG = "AlbumRepository"
-    }
+    /** 仅在明确确认“永久删除”后调用。 */
+    fun delete(photo: LocalPhoto): Boolean = runCatching {
+        if (photo.document) DocumentsContract.deleteDocument(resolver, photo.uri)
+        else resolver.delete(photo.uri, null, null) > 0
+    }.getOrDefault(false)
 }

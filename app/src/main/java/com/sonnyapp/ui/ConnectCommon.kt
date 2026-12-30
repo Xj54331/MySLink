@@ -20,6 +20,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -56,9 +57,10 @@ fun ConnectHelpSheet(vm: DeviceViewModel, onClose: () -> Unit) {
             ?.setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
     }
     var ssid by remember { mutableStateOf(vm.savedSsid) }
-    var pass by remember { mutableStateOf(vm.savedPass) }
+    var pass by remember { mutableStateOf("") }
     var addr by remember { mutableStateOf("") }
     var logOpen by remember { mutableStateOf(false) }
+    val status by vm.status.collectAsState()
 
     BackHandler { onClose() }
 
@@ -159,7 +161,7 @@ fun ConnectHelpSheet(vm: DeviceViewModel, onClose: () -> Unit) {
 
         Spacer(Modifier.height(16.dp))
         Text(
-            vm.status.value,
+            status,
             style = SonnyType.meta, color = ErrorRed,
         )
         Spacer(Modifier.height(24.dp))

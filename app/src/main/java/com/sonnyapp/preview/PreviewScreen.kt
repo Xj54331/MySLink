@@ -1,6 +1,7 @@
 package com.sonnyapp.preview
 
 import android.graphics.Bitmap
+import android.net.Uri
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -16,7 +17,6 @@ import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -37,22 +37,19 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import com.sonnyapp.core.dlna.DlnaItem
-import com.sonnyapp.core.importer.ImportState
 import com.sonnyapp.device.DeviceViewModel
 import com.sonnyapp.theme.Accent
 import com.sonnyapp.theme.AccentSoft
 import com.sonnyapp.theme.OnAccent
-import com.sonnyapp.theme.Ink0
-import com.sonnyapp.theme.Ink1
-import com.sonnyapp.theme.TextHi
-import com.sonnyapp.theme.TextLo
-import com.sonnyapp.theme.TextMid
 import com.sonnyapp.theme.ViewerCanvas
 import com.sonnyapp.theme.ViewerChip
 import com.sonnyapp.theme.ViewerText
 import com.sonnyapp.theme.ViewerTextDim
 import com.sonnyapp.theme.WarnAmber
+import com.sonnyapp.video.VideoPlayerPage
 
 /**
  * 全屏预览页（未下载状态的放大查看 + 一键导入）。
@@ -64,7 +61,7 @@ import com.sonnyapp.theme.WarnAmber
  *  3. ORG：点「加载原图」后流式拉取完整 JPEG 落盘，切换到区域解码视图 ——
  *     这时是**原生分辨率像素级**查看，且内存占用与屏幕同阶而不是原图大小
  *
- * RAW(.ARW) 只有 LRG（相机不提供 ORG，请求返回 406），UI 明确说明。
+ * RAW 和视频仅加载封面，根据设备提供的原文件资源决定可用操作。
  *
  * 左右滑动切换同组照片；底部按钮随任务状态变化：下载 / 导入中 / 已在相册。
  */
@@ -118,8 +115,11 @@ fun PreviewScreen(
                 Text(
                     when {
                         item == null -> ""
+                        item.isVideo -> if (item.canDownloadOriginal) "视频 · 原片" else "视频 · 仅封面"
+                        item.isRaw && item.canDownloadOriginal -> "RAW 原片 · 显示内嵌预览"
                         item.isRaw -> "RAW · 仅 JPEG 预览"
-                        else -> "JPEG 原图"
+                        item.canDownloadOriginal -> "照片 · 原图"
+                        else -> "照片 · 仅预览"
                     },
                     color = ViewerTextDim, fontSize = 10.sp,
                 )
@@ -150,10 +150,17 @@ private fun PreviewPage(
     val downloadedIds by vm.downloadedIds.collectAsState()
     val task = importTasks.firstOrNull { it.id == item.id && !it.isFinished }
     val isDownloaded = item.id in downloadedIds
+    val movie = if (item.isVideo) vm.repository.readerUri(item) else null
+    var playing by remember(item.id) { mutableStateOf<Uri?>(null) }
+    val canViewOriginal = !item.isVideo && !item.isRaw && item.canDownloadOriginal
 
     // LRG 自动加载
-    LaunchedEffect(item.id) {
+    var retry by remember(item.id) { mutableStateOf(0) }
+    var previewFailed by remember(item.id) { mutableStateOf(false) }
+    LaunchedEffect(item.id, retry) {
+        previewFailed = false
         if (lrg == null) lrg = loader.loadLarge(item)
+        previewFailed = lrg == null
     }
 
     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -166,6 +173,12 @@ private fun PreviewPage(
                 val t = thumb()
                 if (t != null) {
                     ZoomableImage(t, Modifier.fillMaxSize())
+                } else if (previewFailed && item.isVideo) {
+                    Text("暂无视频封面", color = ViewerTextDim, fontSize = 13.sp)
+                } else if (previewFailed) {
+                    Button(onClick = { retry++ }) {
+                        Text("预览加载失败 · 重试")
+                    }
                 } else {
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         CircularProgressIndicator(
@@ -177,6 +190,13 @@ private fun PreviewPage(
                     }
                 }
             }
+        }
+
+        if (previewFailed && !item.isVideo && thumb() != null && file == null) {
+            androidx.compose.material3.TextButton(
+                onClick = { retry++ },
+                modifier = Modifier.align(Alignment.TopCenter).padding(top = 96.dp).background(ViewerChip),
+            ) { Text("仅显示缩略图 · 重新加载", color = ViewerText) }
         }
 
         // 顶部加载态说明（原图渐进）
@@ -223,16 +243,25 @@ private fun PreviewPage(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.Bottom,
             ) {
-                Column {
+                Column(Modifier.weight(1f).padding(end = 8.dp)) {
                     Text(
                         item.title,
                         color = ViewerText, fontSize = 12.sp,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis,
                         fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
                     )
                     Text(
                         buildString {
-                            append(if (item.downloadIsOriginal) "原图 · " else "JPEG 预览 · ")
+                            append(when {
+                                item.isVideo && !item.canDownloadOriginal -> "视频 · 未提供原片"
+                                item.isVideo -> "视频 · "
+                                item.isRaw && item.canDownloadOriginal -> "RAW 原片 · "
+                                item.downloadIsOriginal -> "原图 · "
+                                else -> "JPEG 预览 · "
+                            })
+                            if (item.isVideo && !item.canDownloadOriginal) return@buildString
                             val bytes = if (item.originalSize > 0) item.originalSize
+                            else if (item.downloadIsOriginal) 0L
                             else item.resources.firstOrNull { it.isPreviewLarge }?.sizeBytes ?: 0L
                             append(if (bytes > 0) DeviceViewModel.humanSize(bytes) else "大小未知")
                         },
@@ -240,7 +269,9 @@ private fun PreviewPage(
                         fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
                     )
                 }
-                if (fullFile == null && !item.isRaw && !fullLoading) {
+                if (movie != null) {
+                    Button(onClick = { playing = movie }) { Text("直接播放") }
+                } else if (fullFile == null && canViewOriginal && !fullLoading) {
                     Text(
                         "查看原图",
                         color = Accent, fontSize = 11.sp,
@@ -264,6 +295,19 @@ private fun PreviewPage(
             }
 
             Spacer(Modifier.height(12.dp))
+
+            val hint = when {
+                item.isVideo && !item.canDownloadOriginal -> "相机未提供视频文件，请使用读卡器访问原片。"
+                item.isVideo && movie == null && isDownloaded -> "可在「已导入」中播放和剪裁视频。"
+                item.isVideo && movie == null -> "请先导入视频，再到「已导入」播放和剪裁。"
+                item.isRaw && item.canDownloadOriginal -> "当前显示预览，导入时将保留 RAW 原片。"
+                item.isRaw -> "相机仅提供 JPEG 预览，导入 RAW 原片请使用读卡器。"
+                else -> null
+            }
+            if (hint != null) {
+                Text(hint, color = ViewerText, fontSize = 12.sp, lineHeight = 16.sp)
+                Spacer(Modifier.height(8.dp))
+            }
 
             // 主操作按钮：下载 / 导入中 / 已在相册
             when {
@@ -291,6 +335,9 @@ private fun PreviewPage(
                         Text("✓ 已导入", color = Accent, fontSize = 14.sp)
                     }
                 }
+                item.bestDownloadUrl == null -> {
+                    Text("没有可导入的文件", color = ViewerTextDim, fontSize = 12.sp)
+                }
                 else -> {
                     Button(
                         onClick = { vm.enqueueOne(item) },
@@ -298,21 +345,26 @@ private fun PreviewPage(
                         modifier = Modifier.fillMaxWidth().height(50.dp),
                     ) {
                         Text(
-                            if (item.isRaw) "导入 JPEG 预览" else "导入原图",
+                            when {
+                                item.isVideo -> "导入视频"
+                                !item.canDownloadOriginal -> "导入 JPEG 预览"
+                                item.isRaw -> "导入 RAW 原片"
+                                else -> "导入原图"
+                            },
                             color = OnAccent, fontSize = 14.sp,
                             fontWeight = FontWeight.Medium,
                         )
                     }
-                    if (item.isRaw) {
-                        Spacer(Modifier.height(8.dp))
-                        Text(
-                            "RAW 无法通过 Wi-Fi 传输原文件（相机只提供 JPEG 转码预览，请求 .ARW 原图返回 HTTP 406）",
-                            color = WarnAmber.copy(alpha = 0.8f), fontSize = 9.5.sp,
-                            lineHeight = 14.sp,
-                        )
-                    }
                 }
             }
+        }
+    }
+    playing?.let { uri ->
+        Dialog(
+            onDismissRequest = { playing = null },
+            properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
+        ) {
+            VideoPlayerPage(uri, item.title, active = true, onBack = { playing = null })
         }
     }
 }

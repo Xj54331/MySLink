@@ -38,19 +38,23 @@ data class WifiState(
     val connected: Boolean = false,
     val ssid: String? = null,
     val looksLikeCamera: Boolean = false,
+    val gateway: String? = null,
+    val localIp: String? = null,
+    val validated: Boolean = false,
+    val networkId: String? = null,
 )
 
-class CameraNetwork(private val context: Context) {
+class CameraNetwork(private val context: Context, private val onLost: () -> Unit) {
 
     private val cm: ConnectivityManager =
         context.getSystemService(ConnectivityManager::class.java)
     private val wifi: WifiManager =
         context.applicationContext.getSystemService(WifiManager::class.java)
 
-    private var callback: ConnectivityManager.NetworkCallback? = null
+    @Volatile private var callback: ConnectivityManager.NetworkCallback? = null
     private var multicastLock: WifiManager.MulticastLock? = null
 
-    var network: Network? = null
+    @Volatile var network: Network? = null
         private set
 
     /**
@@ -59,10 +63,9 @@ class CameraNetwork(private val context: Context) {
      * Android 10 起 SSID 会被抹掉，需要 NEARBY_WIFI_DEVICES（13+）或定位权限。
      * 读不到不影响使用 —— 下面还有「有没有互联网」这条不需要权限的判据。
      */
-    fun currentSsid(): String? {
+    private fun currentSsid(n: Network): String? {
         // 1) 走 ConnectivityManager —— 不依赖被限制的 WifiManager.connectionInfo
         try {
-            val n = findSystemWifi() ?: return null
             val caps = cm.getNetworkCapabilities(n) ?: return null
             val info = caps.transportInfo as? WifiInfo
             val s = info?.ssid
@@ -80,75 +83,38 @@ class CameraNetwork(private val context: Context) {
         return null
     }
 
-    /**
-     * 当前是否连在某个 Wi-Fi 上。
-     *
-     * **不要用 WifiManager.connectionInfo 判断** —— Android 10+ 缺定位权限时
-     * 其返回的 WifiInfo.networkId 为 -1，会把已连接误判为未连接。
-     * 而且这个错误会让 looksLikeCameraWifi 里的 if (!hasWifi()) return false 直接短路，
-     * 后面那条真正有用的判据根本没机会执行。
-     */
-    fun hasWifi(): Boolean = findSystemWifi() != null
-
-    /** 当前 Wi-Fi 是否被系统验证过能真正上网。相机热点永远是 false。 */
-    fun wifiHasInternet(): Boolean = try {
-        val n = findSystemWifi() ?: return false
-        val caps = cm.getNetworkCapabilities(n) ?: return false
-        caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
-    } catch (e: Exception) {
-        false
-    }
-
-    /**
-     * 当前 Wi-Fi 看起来是不是相机热点。
-     *
-     * 两条判据，任一成立即可：
-     *  1. SSID 以 DIRECT- 开头（索尼相机热点的命名约定）
-     *  2. **这个 Wi-Fi 没有互联网** —— 相机热点绝不提供上网，
-     *     这是不需要任何权限就能拿到的强信号
-     */
-    fun looksLikeCameraWifi(): Boolean {
-        // 判据 1：SSID 命名（最可靠）
-        val ssid = currentSsid()
-        if (ssid != null) {
-            val up = ssid.uppercase()
-            if (up.startsWith("DIRECT-") || up.contains("ILCE") || up.contains("SONY")) return true
+    fun wifiState(n: Network? = findSystemWifi()): WifiState {
+        if (n == null) return WifiState()
+        val ssid = currentSsid(n)
+        val caps = cm.getNetworkCapabilities(n) ?: return WifiState()
+        val validated = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+        val gateway = gatewayAddress(n)?.hostAddress
+        val localIp = localAddress(n)?.hostAddress
+        val named = ssid?.uppercase().orEmpty().let {
+            it.startsWith("DIRECT-") || it.contains("ILCE") || it.contains("SONY")
         }
-        // 判据 2：连着一个"没被验证能上网"的 Wi-Fi —— 相机热点必然如此。
-        // 这里不要先判断 hasWifi，否则一旦判断本身出错就永远不会走到这。
-        val n = findSystemWifi() ?: return false
-        val caps = cm.getNetworkCapabilities(n) ?: return false
-        return !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+        return WifiState(
+            connected = true, ssid = ssid, validated = validated, gateway = gateway,
+            localIp = localIp, networkId = n.toString(),
+            looksLikeCamera = named || !validated || cameraSubnet(localIp, gateway),
+        )
     }
 
-    /** 一次性取当前 Wi-Fi 状态。 */
-    fun wifiState(): WifiState = WifiState(
-        connected = hasWifi(),
-        ssid = currentSsid(),
-        looksLikeCamera = looksLikeCameraWifi(),
-    )
-
-    /**
-     * 找系统当前已连上的 Wi-Fi 网络。
-     *
-     * 优先返回「**没有互联网**的 Wi-Fi」—— 相机热点正是这个特征
-     * （连上后系统会提示"此网络无法访问互联网"，但连接是有效的）。
-     */
+    /** 双 Wi-Fi 时优先相机网段，忽略继承 Wi-Fi 传输标记的 VPN 虚拟网络。 */
     fun findSystemWifi(): Network? {
         return try {
-            var fallback: Network? = null
-            for (n in cm.allNetworks) {
-                val caps = cm.getNetworkCapabilities(n) ?: continue
-                if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) continue
-                if (fallback == null) fallback = n
-                // 判据必须是 VALIDATED 而不是 INTERNET。
-                // 实测相机热点的能力位是 NOT_METERED&INTERNET&NOT_RESTRICTED&TRUSTED…，
-                // **带着 INTERNET 但没有 VALIDATED** —— 用 INTERNET 判断永远匹配不到相机。
-                if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) {
-                    return n
-                }
-            }
-            fallback
+            cm.allNetworks.mapNotNull { n ->
+                val caps = cm.getNetworkCapabilities(n) ?: return@mapNotNull null
+                if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                    caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return@mapNotNull null
+                val ssid = (caps.transportInfo as? WifiInfo)?.ssid.orEmpty().trim('"')
+                var priority = if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) 0 else 1
+                val local = localAddress(n)?.hostAddress
+                if (local != null) priority += 2
+                if (cameraSubnet(local, gatewayAddress(n)?.hostAddress)) priority += 4
+                if (ssid.startsWith("DIRECT-", true) || ssid.contains("ILCE", true)) priority += 8
+                n to priority
+            }.maxByOrNull { it.second }?.first
         } catch (e: Exception) {
             Log.w(TAG, "枚举网络失败: " + e.message)
             null
@@ -164,7 +130,7 @@ class CameraNetwork(private val context: Context) {
      */
     fun adoptSystemWifi(): Network? {
         val n = findSystemWifi() ?: return null
-        network = n
+        if (!observe(n)) return null
         acquireMulticastLock()
         Log.i(TAG, "adopted system wifi: " + n)
         return n
@@ -181,10 +147,40 @@ class CameraNetwork(private val context: Context) {
         val n = findSystemWifi()
             ?: try { cm.activeNetwork } catch (e: Exception) { null }
             ?: return null
-        network = n
-        acquireMulticastLock()
+        if (!observe(n)) return null
         Log.i(TAG, "adopted network (any): " + n)
         return n
+    }
+
+    /** 系统已连接的热点也需要监听断线，只处理当前会话采用的 Network。 */
+    @Synchronized
+    private fun observe(n: Network): Boolean {
+        releaseNetwork()
+        val cb = object : ConnectivityManager.NetworkCallback() {
+            override fun onLost(lost: Network) = handleLost(this, lost)
+        }
+        callback = cb
+        network = n
+        return try {
+            val request = NetworkRequest.Builder().clearCapabilities().build()
+            cm.registerNetworkCallback(request, cb)
+            if (cm.getNetworkCapabilities(n) == null) {
+                releaseNetwork()
+                false
+            } else true
+        } catch (e: Exception) {
+            Log.w(TAG, "监听网络失败: " + e.message)
+            releaseNetwork()
+            false
+        }
+    }
+
+    private fun handleLost(owner: ConnectivityManager.NetworkCallback, lost: Network) {
+        synchronized(this) {
+            if (callback !== owner || network != lost) return
+            network = null
+        }
+        onLost()
     }
 
     /** 连接相机热点。会弹出系统对话框让用户确认（Android 的既定行为）。 */
@@ -204,8 +200,11 @@ class CameraNetwork(private val context: Context) {
             val cb = object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(n: Network) {
                     Log.i(TAG, "camera network available: " + n)
-                    network = n
-                    if (cont.isActive) cont.resume(n)
+                    synchronized(this@CameraNetwork) {
+                        if (callback !== this || !cont.isActive) return
+                        network = n
+                        cont.resume(n)
+                    }
                 }
 
                 override fun onUnavailable() {
@@ -217,11 +216,16 @@ class CameraNetwork(private val context: Context) {
 
                 override fun onLost(n: Network) {
                     Log.w(TAG, "camera network lost: " + n)
-                    if (network == n) network = null
+                    handleLost(this, n)
                 }
             }
             callback = cb
-            cm.requestNetwork(request, cb, timeoutMs)
+            cont.invokeOnCancellation {
+                synchronized(this@CameraNetwork) {
+                    if (callback === cb) releaseNetwork()
+                }
+            }
+            if (cont.isActive) cm.requestNetwork(request, cb, timeoutMs)
         }
 
     /** SSDP 组播接收需要拿 MulticastLock，否则 Wi-Fi 固件会丢弃组播包。 */
@@ -248,21 +252,18 @@ class CameraNetwork(private val context: Context) {
     }
 
     /** 相机 IP = 这个网络的网关（实测 ILCE-6300 = 192.168.122.1）。 */
-    fun gatewayAddress(): InetAddress? {
-        val n = network ?: return null
+    fun gatewayAddress(n: Network): Inet4Address? {
         return try {
             val lp = cm.getLinkProperties(n) ?: return null
-            // 相机热点的默认网关就是相机本身（实测 192.168.122.1）
-            lp.routes.firstOrNull { it.isDefaultRoute }?.gateway
-                ?: lp.routes.firstOrNull { it.gateway != null }?.gateway
+            wifiGateway(lp.routes.filter { it.isDefaultRoute }.map { it.gateway })
+                ?: wifiGateway(lp.routes.map { it.gateway })
         } catch (e: Exception) {
             null
         }
     }
 
     /** 本机在这个网络上的 IPv4 地址。 */
-    fun localAddress(): InetAddress? {
-        val n = network ?: return null
+    fun localAddress(n: Network): InetAddress? {
         return try {
             val lp = cm.getLinkProperties(n) ?: return null
             lp.linkAddresses.map { it.address }.firstOrNull { it is Inet4Address }
@@ -276,14 +277,16 @@ class CameraNetwork(private val context: Context) {
         releaseNetwork()
     }
 
+    @Synchronized
     private fun releaseNetwork() {
+        network = null
         val cb = callback ?: return
+        callback = null
         try {
             cm.unregisterNetworkCallback(cb)
         } catch (e: Exception) {
             // ignore
         }
-        callback = null
     }
 
     private fun intToInet(value: Int): InetAddress = InetAddress.getByAddress(

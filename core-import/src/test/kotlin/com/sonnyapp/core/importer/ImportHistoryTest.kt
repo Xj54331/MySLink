@@ -9,6 +9,15 @@ import org.junit.Test
 /** 批次历史：落盘、重载、去重、删除回收。 */
 class ImportHistoryTest {
 
+    @Test
+    fun `迟到的断线记录不能覆盖已经保存的照片`() {
+        val history = ImportHistory(MemStore())
+        history.add(rec("batch", "photo"))
+        history.add(rec("batch", "photo", ok = false))
+        assertEquals(1, history.batch("batch")!!.successCount)
+        assertEquals(0, history.batch("batch")!!.failedCount)
+    }
+
     private class MemStore : ImportHistory.Store {
         var text = ""
         var writes = 0

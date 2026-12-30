@@ -59,7 +59,10 @@ object DidlParser {
         totalMatches: Int = 0,
         updateId: String = "",
     ): DidlResult {
-        val doc = parseXml(didl) ?: return DidlResult(emptyList(), numberReturned, totalMatches, updateId)
+        val doc = parseXml(didl)
+        if (doc == null || doc.documentElement.tagName.substringAfter(':') != "DIDL-Lite") {
+            return DidlResult(failed = true, error = "相机返回了无效的目录数据")
+        }
         val out = ArrayList<DlnaItem>()
 
         val containers = doc.getElementsByTagName("container")

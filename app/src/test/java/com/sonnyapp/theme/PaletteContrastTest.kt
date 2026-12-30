@@ -1,13 +1,14 @@
 package com.sonnyapp.theme
 
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.toArgb
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
  * 配色对比度：交接文档要求「普通小字与背景达到 4.5:1」。
- * 这里把两套主题 × 四套强调色的文字/按钮组合全算一遍，
+ * 这里把两套主题 × 五套强调色的文字/按钮组合全算一遍，
  * 以后改色值如果压线了，测试会先拦下来，而不是等用户说看不清。
  */
 class PaletteContrastTest {
@@ -110,9 +111,17 @@ class PaletteContrastTest {
     }
 
     @Test
+    fun `默认颜色按明暗切换且保留旧版强调色选择`() {
+        assertEquals(0xFF2056EA, sonnyPalette(false, AccentTheme.AUTO).accent.toArgb().toLong() and 0xFFFFFFFFL)
+        assertEquals(0xFFFF731F, sonnyPalette(true, AccentTheme.AUTO).accent.toArgb().toLong() and 0xFFFFFFFFL)
+        assertEquals(AccentTheme.PINE, AccentTheme.fromId("pine"))
+        for (a in AccentTheme.entries) assertEquals(a, AccentTheme.fromId(a.id))
+    }
+
+    @Test
     fun `无效偏好回落到默认值`() {
-        assertEquals(AccentTheme.PINE, AccentTheme.fromId(null))
-        assertEquals(AccentTheme.PINE, AccentTheme.fromId("不存在的色"))
+        assertEquals(AccentTheme.AUTO, AccentTheme.fromId(null))
+        assertEquals(AccentTheme.AUTO, AccentTheme.fromId("不存在的色"))
         assertEquals(AccentTheme.TERRA, AccentTheme.fromId("terra"))
         assertEquals(ThemeMode.SYSTEM, ThemeMode.fromId(null))
         assertEquals(ThemeMode.DARK, ThemeMode.fromId("dark"))

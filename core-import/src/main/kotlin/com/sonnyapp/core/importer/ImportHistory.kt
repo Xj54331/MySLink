@@ -145,6 +145,7 @@ class ImportHistory(private val store: Store) {
         val row = batches.getOrPut(record.batchId) {
             BatchRow(record.batchId, record.importedAt, TargetKind.MEDIASTORE, "")
         }
+        if (!record.ok && row.records.any { it.ok && it.sourceKey == record.sourceKey }) return
         if (record.ok) {
             // 成功记录唯一；同一来源先前的失败记录被这次成功取代
             val dup = row.records.any { it.ok && it.sourceKey == record.sourceKey }

@@ -71,3 +71,26 @@ enum class TargetKind { MEDIASTORE, SAF }
 
 /** 提交结果：accepted 进入队列，skippedDup 是队列中已存在同 id 任务而跳过的。 */
 data class SubmitResult(val accepted: Int, val skippedDup: Int)
+
+
+/** 面板和通知共用同一口径：未知大小时只显示传输字节与张数。 */
+data class TransferProgress(
+    val saved: Int,
+    val failed: Int,
+    val count: Int,
+    val bytes: Long,
+    val total: Long?,
+) {
+    val fraction: Float
+        get() = if (total != null && total > 0) {
+            (bytes.toDouble() / total).coerceIn(0.0, 1.0).toFloat()
+        } else 0f
+}
+
+fun List<ImportTask>.transferProgress(): TransferProgress = TransferProgress(
+    saved = count { it.state == ImportState.DONE },
+    failed = count { it.state == ImportState.FAILED },
+    count = size,
+    bytes = sumOf { it.doneBytes.coerceAtLeast(0) },
+    total = if (all { it.totalBytes > 0 }) sumOf { it.totalBytes } else null,
+)

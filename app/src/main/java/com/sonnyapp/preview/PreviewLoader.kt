@@ -6,6 +6,9 @@ import android.util.LruCache
 import com.sonnyapp.core.dlna.DlnaItem
 import com.sonnyapp.device.DeviceRepository
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
@@ -15,11 +18,8 @@ import java.io.FileOutputStream
  *
  * ## 与下载共享缓存（ADR-2）
  *
- *  用户主路径是「点开预览看完再决定下载」。原图预览把 ORG_ 完整拉到
- *  `cacheDir/previews/<key>.jpg` 之后，导入同一张图时**不再从相机拉第二遍** ——
- *  相机 Wi-Fi 是整个链路最贵的资源，同一字节不允许走两趟。
- *  （当前版本导入仍走独立流式下载以保持代码路径简单；共享在「再次预览」时生效，
- *   完整复用留给后续：见方案 §2 P1。）
+ *  原图预览与导入复用已完成的缓存。已知原图长度时先校验字节数，
+ *  未知长度时依赖 HTTP 响应校验；导入仅复用可核对长度的缓存。
  *
  * ## 内存与解码
  *
@@ -46,17 +46,32 @@ class PreviewLoader(
     suspend fun loadLarge(item: DlnaItem): Bitmap? {
         val key = "L|" + key(item)
         mem.get(key)?.let { return it }
-        val url = item.previewUrl ?: return null
-        val bmp = withContext(Dispatchers.IO) { decodeStream(url, MAX_PREVIEW_PX) } ?: return null
-        mem.put(key, bmp)
-        return bmp
+        // Only fetch an actual image preview for movies and RAW. A camera can list video
+        // ORG first, and a reader can expose the full RAW stream via a content URI.
+        val candidates = if (item.isVideo || item.isRaw) {
+            listOfNotNull(item.previewUrl, item.thumbnailUrl).distinct().filter { it != item.originalUrl }
+        } else listOfNotNull(item.previewUrl ?: item.thumbnailUrl)
+        for (url in candidates) {
+            val bmp = try {
+                withContext(Dispatchers.IO) { decodeStream(url, MAX_PREVIEW_PX) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                null
+            } ?: continue
+            mem.put(key, bmp)
+            return bmp
+        }
+        return null
     }
 
     /** 原图缓存文件；没有完成缓存返回 null。 */
     fun originalFile(item: DlnaItem): File? {
-        if (!item.downloadIsOriginal) return null
+        if (!item.downloadIsOriginal || item.isRaw || item.isVideo) return null
         val f = File(dir, key(item) + ".jpg")
-        return if (f.exists() && f.length() > 0) f else null
+        val length = f.length()
+        if (length <= 0 || (item.originalSize > 0 && length != item.originalSize)) return null
+        return f.takeIf { validImage(it) }
     }
 
     /**
@@ -66,40 +81,35 @@ class PreviewLoader(
      * 也只认文件路径。
      */
     suspend fun fetchOriginal(item: DlnaItem, onProgress: (Long) -> Unit): File? {
-        originalFile(item)?.let { return it }
+        if (item.isRaw || item.isVideo) return null
         val url = item.originalUrl ?: return null
         return withContext(Dispatchers.IO) {
-            if (!dir.exists()) dir.mkdirs()
-            val tmp = File(dir, key(item) + ".part")
+            originalFile(item)?.let { return@withContext it }
+            if (!dir.isDirectory && !dir.mkdirs()) return@withContext null
+            val cacheKey = key(item)
+            val tmp = try { File.createTempFile(cacheKey, ".part", dir) }
+            catch (_: java.io.IOException) { return@withContext null }
             try {
-                val written = repo.openStream(url)?.use { input ->
-                    FileOutputStream(tmp).use { out ->
-                        val buf = ByteArray(64 * 1024)
-                        var done = 0L
-                        while (true) {
-                            val n = input.read(buf)
-                            if (n <= 0) break
-                            out.write(buf, 0, n)
-                            done += n
-                            onProgress(done)
-                        }
-                        done
-                    }
-                } ?: return@withContext null
-                if (written <= 0) {
-                    tmp.delete()
+                var contentLength = -1L
+                val written = FileOutputStream(tmp).use { out ->
+                    repo.downloadTo(url, out, onProgress) { contentLength = it }
+                }
+                if (written <= 0 || (contentLength > 0 && written != contentLength) ||
+                    (item.originalSize > 0 && written != item.originalSize)) {
                     return@withContext null
                 }
-                val fin = File(dir, key(item) + ".jpg")
-                if (!tmp.renameTo(fin)) {
-                    tmp.copyTo(fin, overwrite = true)
-                    tmp.delete()
-                }
+                if (!validImage(tmp) || key(item) != cacheKey) return@withContext null
+                ensureActive()
+                val fin = File(dir, "$cacheKey.jpg")
+                if (!tmp.renameTo(fin)) return@withContext null
                 trimDir()
                 fin
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                tmp.delete()
                 null
+            } finally {
+                tmp.delete()
             }
         }
     }
@@ -115,29 +125,57 @@ class PreviewLoader(
     }
 
     private fun key(item: DlnaItem): String =
-        Integer.toHexString((deviceKey() + "#" + item.title + "|" + item.originalSize).hashCode())
+        java.util.UUID.nameUUIDFromBytes(
+            "${deviceKey()}|${item.id}|${item.title}|${item.date}|${item.originalSize}".toByteArray(),
+        ).toString()
+
+    private fun validImage(file: File): Boolean {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(file.absolutePath, bounds)
+        return bounds.outWidth > 0 && bounds.outHeight > 0
+    }
 
     private suspend fun decodeStream(url: String, maxPx: Int): Bitmap? {
-        val bytes = repo.openStream(url)?.use { it.readBytes() } ?: return null
-        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
-        val opts = BitmapFactory.Options().apply {
-            inSampleSize = sampleFor(bounds.outWidth, bounds.outHeight, maxPx)
-            inPreferredConfig = Bitmap.Config.ARGB_8888
+        // Some cameras return the entire file when LRG is absent. Spool once for a bounds
+        // pass instead of holding the compressed bytes and a full bitmap on the heap.
+        if (!dir.isDirectory && !dir.mkdirs() && !dir.isDirectory) return null
+        val tmp = File.createTempFile("large-", ".part", dir)
+        try {
+            val context = currentCoroutineContext()
+            val stream = repo.openStream(url) ?: return null
+            stream.use { input ->
+                tmp.outputStream().use { output ->
+                    val chunk = ByteArray(64 * 1024)
+                    var total = 0L
+                    while (true) {
+                        context.ensureActive()
+                        val n = input.read(chunk)
+                        if (n < 0) break
+                        total += n
+                        if (total > 64L * 1024 * 1024) return null
+                        output.write(chunk, 0, n)
+                    }
+                }
+            }
+            context.ensureActive()
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(tmp.absolutePath, bounds)
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+            val opts = BitmapFactory.Options().apply {
+                inSampleSize = sampleFor(bounds.outWidth, bounds.outHeight, maxPx)
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+            }
+            return BitmapFactory.decodeFile(tmp.absolutePath, opts)
+        } finally {
+            tmp.delete()
         }
-        return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
     }
 
     private fun sampleFor(w: Int, h: Int, target: Int): Int {
         if (w <= 0 || h <= 0) return 1
         var s = 1
-        var ww = w
-        var hh = h
-        while (ww / 2 >= target && hh / 2 >= target) {
-            ww /= 2
-            hh /= 2
-            s *= 2
-        }
+        val edge = maxOf(w, h)
+        while (edge.toLong() > target.toLong() * s) s *= 2
         return s
     }
 

@@ -18,7 +18,7 @@ object SonnyType {
     /** 一级页标题，如「相机」「已导入」。 */
     val pageTitle = TextStyle(
         fontFamily = FontFamily.Default,
-        fontWeight = FontWeight.SemiBold,
+        fontWeight = FontWeight.Bold,
         fontSize = 24.sp,
         lineHeight = 32.sp,
     )
@@ -26,7 +26,7 @@ object SonnyType {
     /** 分区标题 / 弹层标题。 */
     val sectionTitle = TextStyle(
         fontFamily = FontFamily.Default,
-        fontWeight = FontWeight.Medium,
+        fontWeight = FontWeight.SemiBold,
         fontSize = 18.sp,
         lineHeight = 26.sp,
     )

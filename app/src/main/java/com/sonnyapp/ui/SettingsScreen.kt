@@ -64,7 +64,7 @@ import com.sonnyapp.theme.TextMid
 /**
  * 设置页：所有技术项收纳在这里，主界面零暴露。
  *
- * 文案按交接文档改过：「保存到」代替「落盘位置」，「同时导入的照片数」
+ * 文案按交接文档改过：「保存到」代替「落盘位置」，「同时导入的文件数」
  * 代替「并发路数」，并明确「对下一批生效」。
  */
 @Composable
@@ -84,7 +84,7 @@ fun SettingsScreen(
 
     val saveLabel = saveTree?.let {
         runCatching { vm.imports.treeLabel(Uri.parse(it)) }.getOrDefault("自选目录")
-    } ?: "相册 · Pictures/SonnyLink"
+    } ?: "系统相册 · Pictures 或 Movies 下的 SonnyLink"
 
     Box(Modifier.fillMaxSize().background(Ink0)) {
         Column(
@@ -115,9 +115,9 @@ fun SettingsScreen(
                 Spacer(Modifier.height(4.dp))
                 Text(
                     if (saveTree == null) {
-                        "系统相册目录，免存储权限；「已导入」按拍摄日期索引这里"
+                        "照片和 RAW 保存到 Pictures，视频保存到 Movies。可在「已导入」查看。"
                     } else {
-                        "自选目录里的照片不会进入「按拍摄日期」，但会在「最近一次导入」里列出"
+                        "自选目录按最近 50 个批次关联。撤销目录权限后，部分项目可能无法打开。"
                     },
                     style = SonnyType.meta, color = TextLo,
                 )
@@ -135,31 +135,29 @@ fun SettingsScreen(
             Spacer(Modifier.height(10.dp))
 
             SectionTitle("导入")
-            Row(
+            Column(
                 Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(Ink1)
                     .padding(16.dp),
-                verticalAlignment = Alignment.CenterVertically,
             ) {
-                Column(Modifier.weight(1f)) {
-                    Text("同时导入的照片数", style = SonnyType.body, color = TextHi)
-                    Spacer(Modifier.height(4.dp))
-                    Text(
-                        "相机端是小 HTTP 服务，调太高只会互相抢带宽。对下一批生效。",
-                        style = SonnyType.meta, color = TextLo,
-                    )
-                }
-                Spacer(Modifier.height(0.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("同时导入的文件数", style = SonnyType.body, color = TextHi)
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    "Wi-Fi 默认 3 项，连接不稳定时可改为 1 项。USB 相机逐次读取。",
+                    style = SonnyType.aux, color = TextMid,
+                )
+                Spacer(Modifier.height(12.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     for (n in listOf(1, 3, 6, 8)) {
-                        Text(
-                            n.toString(),
-                            style = SonnyType.meta,
-                            color = if (concurrency == n) OnAccent else TextMid,
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(50))
-                                .background(if (concurrency == n) Accent else Ink2)
-                                .clickable { vm.imports.setConcurrency(n) }
-                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                        val selected = concurrency == n
+                        androidx.compose.material3.FilterChip(
+                            selected = selected,
+                            onClick = { vm.imports.setConcurrency(n) },
+                            label = { Text("$n 项", style = SonnyType.aux) },
+                            modifier = Modifier.weight(1f).height(48.dp),
+                            colors = androidx.compose.material3.FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = Accent, selectedLabelColor = OnAccent,
+                                labelColor = TextHi,
+                            ),
                         )
                     }
                 }
@@ -167,6 +165,24 @@ fun SettingsScreen(
 
             Spacer(Modifier.height(10.dp))
 
+            val notification = "android.permission.POST_NOTIFICATIONS"
+            val allowNotices = androidx.activity.compose.rememberLauncherForActivityResult(
+                androidx.activity.result.contract.ActivityResultContracts.RequestPermission(),
+            ) { granted ->
+                Toast.makeText(context, if (granted) "后台导入时可在通知栏暂停或继续" else "导入进度仍可在应用内查看",
+                    Toast.LENGTH_SHORT).show()
+            }
+            SmallChip("后台导入通知") {
+                if (android.os.Build.VERSION.SDK_INT >= 33 &&
+                    context.checkSelfPermission(notification) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                    allowNotices.launch(notification)
+                } else {
+                    runCatching {
+                        context.startActivity(android.content.Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                            .putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, context.packageName))
+                    }
+                }
+            }
             SectionTitle("诊断")
             Column(
                 Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(Ink1)
@@ -203,7 +219,7 @@ fun SettingsScreen(
 
             Spacer(Modifier.height(28.dp))
             Text(
-                "SonnyLink 2.0 · 照片导入版\n第三方非官方软件，与索尼公司无任何关联\n仅用于连接你自己拥有的相机",
+                "SonnyLink 3.0 · 影像导入与监看\n第三方非官方软件，与索尼公司无任何关联\n仅用于连接你自己拥有的相机",
                 style = SonnyType.meta, color = TextLo.copy(alpha = 0.7f),
                 modifier = Modifier.padding(bottom = 24.dp),
             )
@@ -262,6 +278,7 @@ private fun AppearanceCard() {
         Spacer(Modifier.height(18.dp))
 
         Text("强调色", style = SonnyType.body, color = TextHi)
+        Text("默认配色随模式切换，浅色用蓝色，深色用橙色。", style = SonnyType.meta, color = TextLo)
         Spacer(Modifier.height(10.dp))
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             for (a in AccentTheme.entries) {
@@ -302,7 +319,7 @@ private fun ModeChip(mode: ThemeMode, selected: Boolean, modifier: Modifier = Mo
     }
 }
 
-/** 四个色块：选中时加描边 + 勾，色块本身显示的就是该主题下的实色。 */
+/** 五个色块：选中时加描边 + 勾，色块本身显示的就是该主题下的实色。 */
 @Composable
 private fun AccentChoice(
     accentTheme: AccentTheme,
@@ -310,7 +327,7 @@ private fun AccentChoice(
     modifier: Modifier = Modifier,
 ) {
     val swatch = if (LocalSonnyPalette.current.dark) accentTheme.dark else accentTheme.light
-    val onSwatch = if (LocalSonnyPalette.current.dark) Color(0xFF122322) else Color.White
+    val onSwatch = if (LocalSonnyPalette.current.dark) Color(0xFF0D0D10) else Color.White
     Column(
         modifier
             .clip(RoundedCornerShape(10.dp))

@@ -1,11 +1,13 @@
 package com.sonnyapp.preview
 
+import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Rect
 import android.graphics.RectF
 import android.net.Uri
+import android.util.Size
 import androidx.compose.animation.core.animate
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
@@ -46,6 +48,7 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
@@ -63,6 +66,7 @@ import com.sonnyapp.theme.ViewerCanvas
 import com.sonnyapp.theme.ViewerChip
 import com.sonnyapp.theme.ViewerText
 import com.sonnyapp.theme.ViewerTextDim
+import com.sonnyapp.video.VideoPlayerPage
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.collectLatest
@@ -82,6 +86,15 @@ private const val MAX_SCALE = 8f
 /** 双击放大的档位。 */
 private const val DOUBLE_TAP_SCALE = 2.5f
 
+/** 部分设备不能整图解码 RAW，但系统媒体提供方仍可读取内嵌预览。 */
+internal fun rawThumbnail(context: Context, uri: Uri, edge: Int): Bitmap? = try {
+    context.contentResolver.loadThumbnail(uri, Size(edge, edge), null)
+} catch (_: Exception) {
+    null
+} catch (_: OutOfMemoryError) {
+    null
+}
+
 /**
  * 单张照片的全屏查看：**适屏起步、双指缩放、单指平移、双击复位**。
  *
@@ -98,10 +111,12 @@ fun ZoomablePhoto(
     source: PhotoSource,
     modifier: Modifier = Modifier,
     contentDescription: String? = null,
+    raw: Boolean = false,
 ) {
     val context = LocalContext.current
     var meta by remember(source.key) { mutableStateOf<PhotoMeta?>(null) }
     var base by remember(source.key) { mutableStateOf<Bitmap?>(null) }
+    var thumbnailOnly by remember(source.key) { mutableStateOf(false) }
     var region by remember(source.key) { mutableStateOf<RegionBitmap?>(null) }
     var error by remember(source.key) { mutableStateOf<PhotoError?>(null) }
     var attempt by remember(source.key) { mutableIntStateOf(0) }
@@ -117,6 +132,7 @@ fun ZoomablePhoto(
         error = null
         meta = null
         base = null
+        thumbnailOnly = false
         region = null
         scale = 1f
         offset = Offset.Zero
@@ -127,6 +143,7 @@ fun ZoomablePhoto(
             }
             meta = m
             base = b
+            if (b == null) error = PhotoError.DECODE
         } catch (e: CancellationException) {
             throw e
         } catch (e: PhotoException) {
@@ -134,10 +151,20 @@ fun ZoomablePhoto(
         } catch (e: Exception) {
             error = PhotoError.DECODE
         }
+        if (raw && error == PhotoError.DECODE && source.uri != null) {
+            val thumb = withContext(Dispatchers.IO) { rawThumbnail(context, source.uri, BASE_EDGE) }
+            if (thumb != null) {
+                thumbnailOnly = true
+                meta = PhotoMeta(thumb.width, thumb.height, 1)
+                base = thumb
+                error = null
+            }
+        }
     }
 
     // 视口变化 → 区域解码。量化后去抖：手势抖动不触发重复解码。
-    LaunchedEffect(source.key, meta, viewSize) {
+    LaunchedEffect(source.key, meta, viewSize, thumbnailOnly) {
+        if (thumbnailOnly) return@LaunchedEffect
         val m = meta ?: return@LaunchedEffect
         if (viewSize.width <= 0 || viewSize.height <= 0) return@LaunchedEffect
         val vw = viewSize.width.toFloat()
@@ -204,10 +231,19 @@ fun ZoomablePhoto(
 
     Box(
         modifier
-            .onSizeChanged { viewSize = it }
+            .clipToBounds()
+            .onSizeChanged { size ->
+                // Activity 自行处理旋转；旧方向的平移量可能让新视口完全看不到照片。
+                if (viewSize != IntSize.Zero && viewSize != size) {
+                    scale = 1f
+                    offset = Offset.Zero
+                    region = null
+                }
+                viewSize = size
+            }
             .semantics { if (contentDescription != null) this.contentDescription = contentDescription }
-            .pointerInput(source.key, meta) {
-                val m = meta ?: return@pointerInput
+            .pointerInput(source.key, meta, viewSize) {
+                if (meta == null) return@pointerInput
                 if (viewSize.width <= 0) return@pointerInput
                 val vw = viewSize.width.toFloat()
                 val vh = viewSize.height.toFloat()
@@ -330,7 +366,7 @@ fun ZoomablePhoto(
         val e = error
         when {
             e != null -> PhotoErrorState(error = e, onRetry = { attempt++ })
-            base == null && e == null -> CircularProgressIndicator(
+            base == null -> CircularProgressIndicator(
                 modifier = Modifier.size(24.dp), color = ViewerTextDim, strokeWidth = 2.dp,
             )
         }
@@ -379,6 +415,8 @@ data class ViewerItem(
     val title: String,
     val subtitle: String,
     val contentDescription: String,
+    val video: Boolean = false,
+    val raw: Boolean = false,
 ) {
     val source: PhotoSource get() = PhotoSource(key = key, uri = uri, filePath = filePath)
 }
@@ -394,6 +432,8 @@ fun PhotoViewer(
     items: List<ViewerItem>,
     startIndex: Int,
     onClose: () -> Unit,
+    onVisible: (String) -> Unit = {},
+    videoActions: @Composable (ViewerItem) -> Unit = {},
     footer: @Composable (ViewerItem?) -> Unit,
 ) {
     if (items.isEmpty()) return
@@ -401,6 +441,8 @@ fun PhotoViewer(
         items.size
     }
     val current = items.getOrNull(pagerState.currentPage)
+    val settled = items.getOrNull(pagerState.settledPage)
+    LaunchedEffect(settled?.key) { settled?.let { onVisible(it.key) } }
 
     Box(Modifier.fillMaxSize().background(ViewerCanvas)) {
         HorizontalPager(
@@ -409,13 +451,25 @@ fun PhotoViewer(
             key = { items[it].key },
         ) { page ->
             val item = items[page]
-            ZoomablePhoto(
-                source = item.source,
-                modifier = Modifier.fillMaxSize(),
-                contentDescription = item.contentDescription,
-            )
+            if (item.video && item.uri != null) {
+                VideoPlayerPage(
+                    uri = item.uri,
+                    title = item.title,
+                    active = page == pagerState.settledPage && page == pagerState.currentPage,
+                    onBack = onClose,
+                    actions = { videoActions(item) },
+                )
+            } else {
+                ZoomablePhoto(
+                    source = item.source,
+                    modifier = Modifier.fillMaxSize(),
+                    contentDescription = item.contentDescription,
+                    raw = item.raw,
+                )
+            }
         }
 
+        if (current?.video == true) return@Box
         Row(
             Modifier.align(Alignment.TopCenter).fillMaxWidth().statusBarsPadding()
                 .padding(horizontal = 12.dp, vertical = 12.dp),

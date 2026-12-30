@@ -25,8 +25,8 @@ android {
         applicationId = "com.sonnyapp"
         minSdk = 29
         targetSdk = 34
-        versionCode = 7
-        versionName = "2.0.0"
+        versionCode = 10
+        versionName = "3.0.2"
     }
 
     signingConfigs {
@@ -103,6 +103,10 @@ dependencies {
   implementation(libs.androidx.compose.ui)
   implementation(libs.androidx.compose.ui.tooling.preview)
   implementation(libs.androidx.compose.material3)
+  implementation("androidx.media3:media3-exoplayer:1.4.1")
+  implementation("androidx.media3:media3-transformer:1.4.1")
+  implementation("androidx.media3:media3-effect:1.4.1")
+  implementation("androidx.exifinterface:exifinterface:1.3.7")
   // Tooling
   debugImplementation(libs.androidx.compose.ui.tooling)
   // Instrumented tests

@@ -19,7 +19,9 @@ jobs:
           distribution: 'temurin'
 
       - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+        uses: android-actions/setup-android@v4
+        with:
+          packages: platform-tools platforms;android-36 build-tools;36.0.0
 
       - name: Cache Gradle
         uses: actions/cache@v4
@@ -31,10 +33,10 @@ jobs:
           restore-keys: gradle-
 
       - name: Run unit tests
-        run: ./gradlew :core-dlna:test :core-import:test
+        run: bash ./gradlew :core-dlna:test :core-import:test :app:testDebugUnitTest
 
       - name: Build debug APK
-        run: ./gradlew :app:assembleDebug
+        run: bash ./gradlew :app:assembleDebug
 
       - name: Upload APK
         uses: actions/upload-artifact@v4

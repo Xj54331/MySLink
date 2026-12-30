@@ -192,6 +192,9 @@ class DidlParserTest {
 
     @Test
     fun emptyOrBrokenInputDoesNotCrash() {
+        assertTrue(DidlParser.parseSoap("<html>not dlna</html>").failed)
+        assertTrue(DidlParser.parseSoap("<Fault>timeout</Fault>").failed)
+        assertFalse(DidlParser.parseSoap("<Result>&lt;DIDL-Lite/&gt;</Result>").failed)
         assertEquals(0, DidlParser.parseSoap("").items.size)
         assertEquals(0, DidlParser.parseSoap("<html>not dlna</html>").items.size)
         assertEquals(0, DidlParser.parse("<DIDL-Lite></DIDL-Lite>").items.size)

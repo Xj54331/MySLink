@@ -35,7 +35,17 @@ import java.net.URL
  *  - **RAW(.ARW) 只有转码预览，没有 ORG_** —— 直接请求 ORG_*.ARW 会得到 HTTP 406
  *  - GetProtocolInfo 只声明 image/jpeg —— **视频也拿不到**
  */
-class DlnaClient(private val network: Network) {
+class DlnaClient(private val network: Network, private val note: (String) -> Unit) {
+    var accessDenied = false
+        private set
+    var remoteControlOnly = false
+        private set
+
+    private fun reportFailure(stage: String, e: Exception) {
+        val message = e.message.orEmpty()
+        if (e is SecurityException || "EACCES" in message || "EPERM" in message) accessDenied = true
+        note("$stage 失败 · ${e.javaClass.simpleName} ${message.take(150)}")
+    }
 
     var controlUrl: String = ""
         private set
@@ -47,45 +57,61 @@ class DlnaClient(private val network: Network) {
         private set
     var friendlyName: String = ""
         private set
+    var modelName: String = ""
+        private set
+    var deviceId: String = ""
+        private set
 
     val isReady: Boolean get() = controlUrl.isNotEmpty()
 
     // ------------------------------------------------------------ 发现
 
-    /**
-     * SSDP 发现 + 抓取设备描述，定位 ContentDirectory 的控制地址。
-     *
-     * ssdp:all 有时第一发收不到（组播锁或网卡刚上线时的抖动），因此
-     * **对每个 ST 都重试一轮**，实测第一发 0 条、第二发 6 条。
-     */
-    fun discover(timeoutMs: Int = 2500): Boolean {
-        val locations = LinkedHashSet<String>()
-        val searchTypes = listOf(
+    /** 重发时换用新套接字，最后一轮为 MX 留足响应时间。 */
+    fun discover(): Boolean {
+        var replies = 0
+        val types = listOf(
             "urn:schemas-upnp-org:device:MediaServer:1",
             "urn:schemas-upnp-org:service:ContentDirectory:1",
             "ssdp:all",
         )
-        for (st in searchTypes) {
-            // 收到响应后立即返回；找到设备后不再尝试其余 ST。
-            // ssdpSearch 若不提前返回，每轮都会等满超时。
-            // 因此这里只对每个 ST 探测一次。
-            val rs = ssdpSearch(st, timeoutMs)
-            for (text in rs) {
-                val r = SsdpMessages.parse(text)
-                if (r.location.isNotEmpty()) locations.add(r.location)
-                if (serverHeader.isEmpty() && r.server.isNotEmpty()) serverHeader = r.server
+        val group = InetAddress.getByName(SsdpMessages.ADDRESS)
+        val buffer = ByteArray(8192)
+        for (round in 1..2) {
+            val locations = HashSet<String>()
+            try {
+                DatagramSocket().use { socket ->
+                    network.bindSocket(socket)
+                    for (type in types) {
+                        val bytes = SsdpMessages.mSearchBytes(type, mx = 1)
+                        socket.send(DatagramPacket(bytes, bytes.size, group, SsdpMessages.PORT))
+                    }
+                    val until = android.os.SystemClock.elapsedRealtime() + if (round == 1) 1300L else 2100L
+                    while (true) {
+                        val remaining = until - android.os.SystemClock.elapsedRealtime()
+                        if (remaining <= 0) break
+                        socket.soTimeout = remaining.toInt()
+                        val packet = DatagramPacket(buffer, buffer.size)
+                        try {
+                            socket.receive(packet)
+                        } catch (_: SocketTimeoutException) {
+                            break
+                        }
+                        replies++
+                        val response = SsdpMessages.parse(String(buffer, 0, packet.length, Charsets.US_ASCII))
+                        if (response.location.isNotEmpty() && locations.add(response.location) &&
+                            connectViaDescription(response.location)) {
+                            note("SSDP 第 $round 轮已找到相册服务")
+                            serverHeader = response.server
+                            return true
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                reportFailure("SSDP 第 $round 轮", e)
+                if (accessDenied) break
             }
-            if (locations.isNotEmpty()) break
         }
-        if (locations.isEmpty()) {
-            Log.w(TAG, "SSDP 没有发现任何设备")
-            return false
-        }
-
-        // 逐个抓设备描述，找 ContentDirectory
-        for (loc in locations) {
-            if (connectViaDescription(loc)) return true
-        }
+        note("SSDP 共收到 $replies 条应答，未找到相册服务")
         return false
     }
 
@@ -105,10 +131,18 @@ class DlnaClient(private val network: Network) {
 
     /** 抓取设备描述并定位 ContentDirectory 控制地址。 */
     private fun connectViaDescription(loc: String): Boolean {
-        val xml = try { httpGetString(loc) } catch (e: Exception) { null } ?: return false
+        val xml = try {
+            httpGetString(loc)
+        } catch (e: Exception) {
+            reportFailure("读取设备描述", e)
+            return false
+        }
         deviceDescriptionUrl = loc
         val name = tagOf(xml, "friendlyName")
-        if (name.isNotEmpty()) friendlyName = name
+        friendlyName = name
+        modelName = tagOf(xml, "modelName")
+        deviceId = tagOf(xml, "UDN")
+        connectionManagerUrl = ""
 
         val types = tagsOf(xml, "serviceType")
         val ctrls = tagsOf(xml, "controlURL")
@@ -122,19 +156,21 @@ class DlnaClient(private val network: Network) {
             }
         }
         if (controlUrl.isNotEmpty()) {
-            Log.i(TAG, "DLNA ready: " + friendlyName + "  control=" + controlUrl)
+            Log.i(TAG, "DLNA ready")
             return true
         }
+        if ("ScalarWebAPI" in xml) remoteControlOnly = true
+        note("设备描述未提供 ContentDirectory")
         return false
     }
 
     // ------------------------------------------------------------ 浏览
 
     fun browse(objectId: String = "0", startIndex: Int = 0, count: Int = 50): DidlResult {
-        if (controlUrl.isEmpty()) return DidlResult()
+        if (controlUrl.isEmpty()) return DidlResult(failed = true, error = "相机未连接")
         val soap = SoapMessages.browse(objectId, startIndex, count)
         val body = soapPost(controlUrl, SoapMessages.CONTENT_DIRECTORY, "Browse", soap)
-            ?: return DidlResult()
+            ?: return DidlResult(failed = true, error = "相机未返回目录数据")
         return DidlParser.parseSoap(body)
     }
 
@@ -158,92 +194,46 @@ class DlnaClient(private val network: Network) {
 
     /** 打开一个资源的字节流。调用方负责关闭。 */
     fun openStream(url: String): InputStream? {
+        val conn = network.openConnection(URL(url)) as HttpURLConnection
         return try {
-            val conn = network.openConnection(URL(url)) as HttpURLConnection
             conn.connectTimeout = 8000
             conn.readTimeout = 20000
             conn.requestMethod = "GET"
             val code = conn.responseCode
             if (code !in 200..299) {
-                Log.w(TAG, "下载失败 HTTP " + code + " : " + url.take(120))
+                Log.w(TAG, "下载失败 HTTP $code")
                 conn.disconnect()
                 return null
             }
             conn.inputStream
         } catch (e: Exception) {
-            Log.w(TAG, "下载异常: " + (e.message ?: ""))
+            conn.disconnect()
+            Log.w(TAG, "下载异常: " + e.javaClass.simpleName)
             null
         }
     }
 
-    /** 带进度回调的下载。返回写入的字节数；失败返回 -1。 */
-    fun download(url: String, out: java.io.OutputStream, onProgress: (Long, Long) -> Unit): Long {
+    /** 每次读取检查取消，进度最多每 200ms 发布一次，结束时补齐最后一帧。 */
+    fun download(
+        url: String,
+        out: java.io.OutputStream,
+        checkActive: () -> Unit,
+        onProgress: (Long, Long) -> Unit,
+    ): Long {
         return try {
-            val conn = network.openConnection(URL(url)) as HttpURLConnection
-            conn.connectTimeout = 8000
-            conn.readTimeout = 30000
-            conn.requestMethod = "GET"
-            val code = conn.responseCode
-            if (code !in 200..299) {
-                conn.disconnect()
-                return -1L
-            }
-            val total = conn.contentLengthLong
-            var done = 0L
-            val buf = ByteArray(64 * 1024)
-            conn.inputStream.use { input ->
-                while (true) {
-                    val n = input.read(buf)
-                    if (n <= 0) break
-                    out.write(buf, 0, n)
-                    done += n
-                    onProgress(done, total)
-                }
-            }
-            out.flush()
-            conn.disconnect()
-            done
-        } catch (e: Exception) {
-            Log.w(TAG, "下载中断: " + (e.message ?: ""))
-            -1L
+            RangeDownload(
+                open = { network.openConnection(URL(url)) as HttpURLConnection },
+                clock = { android.os.SystemClock.elapsedRealtime() },
+                note = note,
+            ).copy(out, checkActive, onProgress)
+        } catch (e: java.io.IOException) {
+            // The repository logs the exception message. Do not leak a temporary media URL.
+            if ("://" in e.message.orEmpty()) throw java.io.IOException("网络传输异常 · ${e.javaClass.simpleName}", e)
+            throw e
         }
     }
 
     // ------------------------------------------------------------ 内部
-
-    private fun ssdpSearch(st: String, timeoutMs: Int): List<String> {
-        val out = ArrayList<String>()
-        var socket: DatagramSocket? = null
-        try {
-            socket = DatagramSocket()
-            socket.soTimeout = 1200
-            try { network.bindSocket(socket) } catch (e: Exception) { }
-            val bytes = SsdpMessages.mSearchBytes(st)
-            val group = InetAddress.getByName(SsdpMessages.ADDRESS)
-            socket.send(DatagramPacket(bytes, bytes.size, group, SsdpMessages.PORT))
-            val buf = ByteArray(8192)
-            val deadline = System.currentTimeMillis() + timeoutMs
-            while (System.currentTimeMillis() < deadline) {
-                try {
-                    val p = DatagramPacket(buf, buf.size)
-                    socket.receive(p)
-                    out.add(String(p.data, 0, p.length, Charsets.US_ASCII))
-                    // 拿到第一个响应就够定位设备了，立刻返回 —— 不要再空等
-                    break
-                } catch (e: SocketTimeoutException) {
-                    // soTimeout（1.2s）内没有响应就认为这台设备不存在，不必空转到 deadline
-                    break
-                } catch (e: Exception) {
-                    break
-                }
-            }
-        } catch (e: Exception) {
-            Log.w(TAG, "SSDP 异常: " + (e.message ?: ""))
-        } finally {
-            try { socket?.close() } catch (e: Exception) { }
-        }
-        return out
-    }
 
     private fun soapPost(
         url: String,
@@ -251,8 +241,8 @@ class DlnaClient(private val network: Network) {
         action: String,
         soap: String,
     ): String? {
+        val conn = network.openConnection(URL(url)) as HttpURLConnection
         return try {
-            val conn = network.openConnection(URL(url)) as HttpURLConnection
             conn.connectTimeout = 6000
             conn.readTimeout = 20000
             conn.requestMethod = "POST"
@@ -261,20 +251,23 @@ class DlnaClient(private val network: Network) {
             conn.setRequestProperty("SOAPAction", SoapMessages.soapAction(serviceType, action))
             OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { it.write(soap) }
             val code = conn.responseCode
-            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-            val body = stream?.bufferedReader()?.use { it.readText() }
-            conn.disconnect()
-            body
+            if (code !in 200..299) {
+                conn.errorStream?.close()
+                throw java.io.IOException("HTTP $code")
+            }
+            conn.inputStream.bufferedReader().use { it.readText() }
         } catch (e: Exception) {
             Log.w(TAG, action + " 失败: " + (e.message ?: ""))
             null
+        } finally {
+            conn.disconnect()
         }
     }
 
-    private fun httpGetString(url: String): String? {
+    private fun httpGetString(url: String): String {
         val conn = network.openConnection(URL(url)) as HttpURLConnection
-        conn.connectTimeout = 6000
-        conn.readTimeout = 10000
+        conn.connectTimeout = 2000
+        conn.readTimeout = 3500
         conn.requestMethod = "GET"
         return try {
             conn.inputStream.bufferedReader().use { it.readText() }

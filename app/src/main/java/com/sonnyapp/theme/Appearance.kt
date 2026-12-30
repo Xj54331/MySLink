@@ -26,8 +26,8 @@ object Appearance {
     var mode by mutableStateOf(ThemeMode.SYSTEM)
         private set
 
-    /** 当前强调色。默认「海松绿」。 */
-    var accent by mutableStateOf(AccentTheme.PINE)
+    /** 当前强调色。默认深色亮橙、浅色钴蓝。 */
+    var accent by mutableStateOf(AccentTheme.AUTO)
         private set
 
     /** 在 Application 启动时调用一次：把上次的选择读回来。 */

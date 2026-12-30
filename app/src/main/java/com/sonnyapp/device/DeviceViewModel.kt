@@ -15,7 +15,6 @@ import com.sonnyapp.import.EnqueueOutcome
 import com.sonnyapp.util.Dates
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -28,7 +27,23 @@ import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 
 /** 列表筛选模式。默认仅显示原图；RAW 预览图数量过多会影响滚动性能。 */
-enum class FilterMode { ORIGINALS_ONLY, ALL }
+enum class FilterMode(val label: String) {
+    ORIGINALS_ONLY("可导原件"), ALL("全部"), PHOTOS("照片"), RAW("RAW"), VIDEOS("视频"), NEW("未导入")
+}
+
+internal fun DlnaItem.matches(filter: FilterMode, text: String, downloaded: Set<String>): Boolean =
+    (text.isBlank() || title.contains(text.trim(), ignoreCase = true) || date.contains(text.trim())) &&
+        when (filter) {
+            FilterMode.ORIGINALS_ONLY -> canDownloadOriginal
+            FilterMode.ALL -> true
+            FilterMode.PHOTOS -> !isRaw && !isVideo
+            FilterMode.RAW -> isRaw
+            FilterMode.VIDEOS -> isVideo
+            FilterMode.NEW -> id !in downloaded
+        }
+
+internal fun Set<String>.toggleRange(ids: Set<String>): Set<String> =
+    if (containsAll(ids)) this - ids else this + ids
 
 /**
  * 相机页的可见状态机。UI 只按这个枚举决定显示哪一块，
@@ -67,9 +82,6 @@ data class ScanState(
     val complete: Boolean = true,
 )
 
-/** 读失败的目录，供「重试」用。 */
-data class DirFailure(val id: String, val label: String)
-
 /**
  * 设备页视图模型：连接相机、浏览卡内照片、缩略图缓存、多选。
  *
@@ -87,7 +99,18 @@ data class DirFailure(val id: String, val label: String)
 class DeviceViewModel(app: Application) : AndroidViewModel(app) {
 
     private val sonnyApp = app as SonnyApp
-    private val repo = DeviceRepository(app)
+    private val repo = DeviceRepository(app) {
+        viewModelScope.launch { onNetworkLost() }
+    }
+    private val usb = UsbAccess(app) { id ->
+        if (repo.usbId == id) {
+            disconnect()
+            _phase.value = CameraPhase.IDLE
+            _status.value = "USB 已断开，请重新接入相机"
+        }
+    }
+    var monitoring = false
+    private var openingSource = false
     private val prefs = app.getSharedPreferences("sonnyapp", 0)
 
     /** 导入队列（Application 级，跨页面存活）。 */
@@ -113,12 +136,18 @@ class DeviceViewModel(app: Application) : AndroidViewModel(app) {
     val connected: StateFlow<Boolean> = _connected.asStateFlow()
 
     private val _allFiles = MutableStateFlow<List<DlnaItem>>(emptyList())
+    // 断线后保留界面快照，但只有本次连接重新读到的地址可用于重试。
+    private val sessionItems = HashMap<String, DlnaItem>()
     val allFiles: StateFlow<List<DlnaItem>> = _allFiles.asStateFlow()
 
     private val _groups = MutableStateFlow<List<DayGroup>>(emptyList())
     val groups: StateFlow<List<DayGroup>> = _groups.asStateFlow()
 
-    private val _filter = MutableStateFlow(FilterMode.ORIGINALS_ONLY)
+    private val _search = MutableStateFlow("")
+    val search = _search.asStateFlow()
+    private val _pending = MutableStateFlow<List<DlnaItem>>(emptyList())
+    val pending = _pending.asStateFlow()
+    private val _filter = MutableStateFlow(FilterMode.ALL)
     val filter: StateFlow<FilterMode> = _filter.asStateFlow()
 
     private val _selected = MutableStateFlow<Set<String>>(emptySet())
@@ -139,9 +168,6 @@ class DeviceViewModel(app: Application) : AndroidViewModel(app) {
     private val _scan = MutableStateFlow(ScanState())
     val scan: StateFlow<ScanState> = _scan.asStateFlow()
 
-    private val _failedDirs = MutableStateFlow<List<DirFailure>>(emptyList())
-    val failedDirs: StateFlow<List<DirFailure>> = _failedDirs.asStateFlow()
-
     /** 相机身份（型号@主机）；空串表示尚未识别。 */
     private val _cameraKey = MutableStateFlow("")
     val cameraKey: StateFlow<String> = _cameraKey.asStateFlow()
@@ -149,7 +175,7 @@ class DeviceViewModel(app: Application) : AndroidViewModel(app) {
     val repository: DeviceRepository get() = repo
 
     /** 已连接相机的 DLNA 名称（未连接为空串）。 */
-    val deviceName: String get() = repo.friendlyName
+    val deviceName: String get() = repo.displayName
 
     private var connectJob: Job? = null
     private var scanJob: Job? = null
@@ -161,8 +187,9 @@ class DeviceViewModel(app: Application) : AndroidViewModel(app) {
     private var lastAutoAt: Long = 0L
 
     init {
+        if (prefs.contains("pass")) prefs.edit().remove("pass").apply()
         viewModelScope.launch {
-            imports.tasks.collect { refreshDownloaded() }
+            imports.batches.collect { refreshDownloaded() }
         }
     }
 
@@ -178,13 +205,13 @@ class DeviceViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             val st = withContext(Dispatchers.IO) { repo.wifiState() }
             _wifi.value = st
-            if (_connected.value || _busy.value) return@launch
+            if (monitoring || _connected.value || _busy.value) return@launch
             if (!st.looksLikeCamera) {
-                if (_phase.value == CameraPhase.IDLE) _status.value = ""
+                repo.recordIdle(st)
                 return@launch
             }
             // 同一签名 3 秒内只自动试一次，避免每次 resume 都重建会话
-            val key = (st.ssid ?: "unknown") + "|" + st.connected
+            val key = "${st.networkId}|${st.ssid}|${st.gateway}"
             val now = System.currentTimeMillis()
             if (key == lastAutoKey && now - lastAutoAt < AUTO_COOLDOWN_MS) return@launch
             lastAutoKey = key
@@ -206,11 +233,12 @@ class DeviceViewModel(app: Application) : AndroidViewModel(app) {
             _phase.value = if (auto) CameraPhase.DISCOVERING else CameraPhase.CHECKING
             _status.value = "正在查找相机…"
             val failure = try {
-                repo.connectViaSystemWifi()
+                repo.connectViaSystemWifi(auto)
             } catch (e: Exception) {
                 ConnectFailure.Other(e.message ?: "连接出现异常")
             }
             if (gen != connectGen) return@launch
+            if (failure != null) repo.disconnect()
             when (failure) {
                 null -> onConnected()
                 ConnectFailure.NoWifi -> {
@@ -250,9 +278,10 @@ class DeviceViewModel(app: Application) : AndroidViewModel(app) {
             _busy.value = true
             _phase.value = CameraPhase.CHECKING
             _status.value = "正在连接 $ssid …"
-            prefs.edit().putString("ssid", ssid).putString("pass", pass).apply()
+            prefs.edit().putString("ssid", ssid).remove("pass").apply()
             val failure = repo.connect(ssid, pass.ifEmpty { null })
             if (gen != connectGen) return@launch
+            if (failure != null) repo.disconnect()
             if (failure == null) {
                 onConnected()
             } else {
@@ -277,6 +306,7 @@ class DeviceViewModel(app: Application) : AndroidViewModel(app) {
             _status.value = "正在连接 $location …"
             val failure = repo.connectManual(location)
             if (gen != connectGen) return@launch
+            if (failure != null) repo.disconnect()
             if (failure == null) {
                 onConnected()
             } else {
@@ -287,33 +317,82 @@ class DeviceViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    fun openSource(tree: android.net.Uri? = null) {
+        if (_busy.value || imports.isActive || monitoring) return
+        disconnect()
+        val gen = ++connectGen
+        openingSource = true
+        _busy.value = true
+        _phase.value = CameraPhase.IDLE
+        _status.value = if (tree == null) "正在连接 USB 相机…" else "正在打开存储卡…"
+        connectJob = viewModelScope.launch {
+            var pending: WiredSource? = null
+            try {
+                withContext(Dispatchers.IO) {
+                    pending = if (tree == null) usb.open() else ReaderSource(sonnyApp, tree)
+                }
+                if (gen != connectGen) return@launch
+                repo.attach(requireNotNull(pending))
+                pending = null
+                onConnected()
+            } catch (e: Exception) {
+                if (gen == connectGen) {
+                    _status.value = e.message ?: "设备无法访问，请重新连接"
+                    _busy.value = false
+                }
+            } finally {
+                pending?.close()
+                if (gen == connectGen) openingSource = false
+            }
+        }
+    }
+
     private fun onConnected() {
+        sessionItems.clear()
+        _search.value = ""
+        _filter.value = FilterMode.ALL
+        _pending.value = emptyList()
         _connected.value = true
         val key = repo.deviceKey
-        if (key.isNotEmpty() && key != _cameraKey.value) {
+        if (repo.wired || key.isEmpty() || key != _cameraKey.value) {
+            _allFiles.value = emptyList()
+            _groups.value = emptyList()
+            _downloadedIds.value = emptySet()
             // 换机：内存缩略图必须整体作废，否则 B 的条目会显示 A 的照片
             thumbCache.evictAll()
         }
         _cameraKey.value = key
         _phase.value = CameraPhase.CONNECTED
-        _status.value = "已连接 " + repo.friendlyName
-        imports.attachRepository(repo)
+        _status.value = "已连接 " + deviceName
+        imports.attachRepository(repo, previewLoader)
         // 先清忙再调 loadAll（loadAll 开头是「忙就返回」，顺序反了会静默什么都不做）
         _busy.value = false
         loadAll()
     }
 
+    private fun onNetworkLost() {
+        if (openingSource || repo.wired || repo.network != null || (!_connected.value && !_busy.value)) return
+        disconnect()
+        _status.value = "相机网络已断开 · 请重新连接"
+        refreshWifiState()
+    }
+
     fun disconnect() {
+        openingSource = false
         connectGen++
         scanGen++
+        connectJob?.cancel()
+        scanJob?.cancel()
+        scanJob = null
         imports.detachRepository()
-        viewModelScope.launch {
-            repo.disconnect()
-            _connected.value = false
-            _phase.value = CameraPhase.DISCONNECTED
-            _selected.value = emptySet()
-            _status.value = "已断开相机 · 已导入的照片仍可查看"
-        }
+        repo.disconnect()
+        _busy.value = false
+        _pending.value = emptyList()
+        _connected.value = false
+        _scan.value = _scan.value.copy(reading = false)
+        _phase.value = CameraPhase.DISCONNECTED
+        _selected.value = emptySet()
+        _status.value = "已断开相机 · 已导入的照片仍可查看"
     }
 
     /** 只刷新 Wi-Fi 状态，不连接。 */
@@ -335,45 +414,43 @@ class DeviceViewModel(app: Application) : AndroidViewModel(app) {
      * 就把新照片发布出去。失败目录单独计数，不清空已读列表。
      */
     fun loadAll() {
-        if (scanJob?.isActive == true) return
+        if (!_connected.value || scanJob?.isActive == true) return
         val gen = ++scanGen
         scanJob = viewModelScope.launch {
             _busy.value = true
             _scan.value = ScanState(reading = true)
-            _failedDirs.value = emptyList()
             val visited = HashSet<String>()
-            val pending = ArrayDeque<Pair<String, Int>>()
-            pending.add("0" to 0)
+            val pending = ArrayDeque<String>()
+            pending.add("0")
+            val previous = _allFiles.value
             val all = ArrayList<DlnaItem>()
             val seenIds = HashSet<String>()
             var failed = 0
             var done = 0
             var complete = true
-            val failures = ArrayList<DirFailure>()
             try {
                 while (pending.isNotEmpty()) {
                     if (gen != scanGen) return@launch
-                    val (id, depth) = pending.removeFirst()
+                    val id = pending.removeFirst()
                     if (!visited.add(id)) continue
+                    check(visited.size <= 5000) { "相机目录超过读取上限" }
                     val r = repo.browseAll(id)
                     if (gen != scanGen) return@launch
                     done++
                     if (r.failed) {
                         failed++
                         complete = false
-                        failures.add(DirFailure(id, id))
-                        _failedDirs.value = failures.toList()
-                    } else {
-                        for (f in r.files) {
-                            if (seenIds.add(f.id)) all.add(f)
-                        }
-                        if (depth < MAX_DEPTH) {
-                            for (c in r.containers) {
-                                if (c.id !in visited) pending.add(c.id to depth + 1)
-                            }
+                    }
+                    for (f in r.files) {
+                        if (f.bestDownloadUrl != null && seenIds.add(f.id)) {
+                            all.add(f)
+                            sessionItems[f.id] = f
                         }
                     }
-                    publish(all)
+                    for (c in r.containers) {
+                        if (c.id !in visited) pending.add(c.id)
+                    }
+                    if (r.files.isNotEmpty()) publish(all + previous.filterNot { it.id in seenIds })
                     _scan.value = ScanState(
                         reading = true,
                         dirsDone = done,
@@ -381,8 +458,15 @@ class DeviceViewModel(app: Application) : AndroidViewModel(app) {
                         failedDirs = failed,
                         complete = false,
                     )
-                    _status.value = "正在读取 · 已找到 " + all.size + " 张" +
+                    _status.value = "正在读取 · 已找到 " + all.size + " 项" +
                         (if (failed > 0) " · $failed 个目录失败" else "")
+                }
+                if (complete) {
+                    sessionItems.keys.retainAll(seenIds)
+                    publish(all)
+                } else {
+                    val retained = previous.filterNot { it.id in seenIds }
+                    publish(all + retained)
                 }
                 _scan.value = ScanState(
                     reading = false,
@@ -391,12 +475,15 @@ class DeviceViewModel(app: Application) : AndroidViewModel(app) {
                     failedDirs = failed,
                     complete = complete,
                 )
+                _pending.value = imports.recoverable(_cameraKey.value, all)
+                _selected.value = _selected.value.intersect(seenIds)
                 _status.value = when {
-                    all.isEmpty() && complete -> "卡内没有照片"
-                    failed > 0 -> "部分照片尚未读取 · 已找到 " + all.size + " 张"
-                    else -> "已显示 " + all.size + " 张"
+                    all.isEmpty() && complete -> "卡内没有可读取的影像"
+                    failed > 0 -> "部分照片尚未读取 · 已找到 " + all.size + " 项"
+                    else -> "已显示 " + all.size + " 项"
                 }
             } catch (e: Exception) {
+                if (gen != scanGen) return@launch
                 _scan.value = ScanState(
                     reading = false, dirsDone = done, dirsTotal = done,
                     failedDirs = failed + 1, complete = false,
@@ -408,44 +495,33 @@ class DeviceViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** 重试读取失败的全部目录（已读列表保留，不清空）。 */
-    fun retryFailedDirs() {
-        loadAll()
-    }
+    /** 重试时遍历子目录，保留已读照片，直到完整扫描结束。 */
+    fun retryFailedDirs() = loadAll()
 
-    /**
-     * 只重试一个失败的目录：成功则把它新增的照片合并进列表，不清掉已读内容。
-     * 对应交接文档「读取失败保留已读列表，给对应目录重试」。
-     */
-    fun retryDir(id: String) {
-        viewModelScope.launch {
-            _scan.value = _scan.value.copy(reading = true)
-            val r = repo.browseAll(id)
-            if (!r.failed) {
-                val merged = _allFiles.value.associateBy { it.id }.toMutableMap()
-                for (f in r.files) merged[f.id] = f
-                _allFiles.value = merged.values.sortedWith(compareByDescending { it.date })
-                regroup()
-                _failedDirs.value = _failedDirs.value.filterNot { it.id == id }
-                val left = _failedDirs.value.size
-                _scan.value = _scan.value.copy(
-                    reading = false,
-                    failedDirs = left,
-                    complete = left == 0,
-                )
-                _status.value = "已显示 " + _allFiles.value.size + " 张" +
-                    (if (left > 0) " · 仍有 $left 个目录未读取" else "")
-            } else {
-                _scan.value = _scan.value.copy(reading = false)
-                _status.value = "这个文件夹仍然读取失败，请确认相机连接"
-            }
-        }
-    }
+    fun retryImport(batchId: String, itemId: String? = null): Int = imports.retryFailed(batchId, sessionItems, itemId)
 
     private fun publish(all: List<DlnaItem>) {
         val sorted = all.sortedWith(compareByDescending { it.date })
         _allFiles.value = sorted
+        refreshDownloaded()
         regroup()
+    }
+
+    fun search(value: String) {
+        _search.value = value
+        regroup()
+    }
+
+    fun toggleRange(items: List<DlnaItem>) {
+        _selected.value = _selected.value.toggleRange(items.mapTo(HashSet()) { it.id })
+    }
+
+    fun resolvePending(resume: Boolean): Int {
+        val files = _pending.value
+        _pending.value = emptyList()
+        if (resume) return imports.enqueue(files).accepted
+        imports.discard(_cameraKey.value, files)
+        return 0
     }
 
     fun setFilter(mode: FilterMode) {
@@ -455,10 +531,7 @@ class DeviceViewModel(app: Application) : AndroidViewModel(app) {
 
     /** 按筛选条件重建「按拍摄日期分组」的列表。 */
     private fun regroup() {
-        val src = when (_filter.value) {
-            FilterMode.ORIGINALS_ONLY -> _allFiles.value.filter { it.canDownloadOriginal }
-            FilterMode.ALL -> _allFiles.value
-        }
+        val src = _allFiles.value.filter { it.matches(_filter.value, _search.value, _downloadedIds.value) }
         val byDay = LinkedHashMap<String, MutableList<DlnaItem>>()
         for (item in src) {
             val day = Dates.dayKey(item.date)
@@ -467,7 +540,6 @@ class DeviceViewModel(app: Application) : AndroidViewModel(app) {
         _groups.value = byDay.entries
             .sortedByDescending { it.key }
             .map { DayGroup(it.key, Dates.prettyDay(it.key), it.value) }
-        refreshDownloaded()
     }
 
     private fun refreshDownloaded() {
@@ -476,6 +548,10 @@ class DeviceViewModel(app: Application) : AndroidViewModel(app) {
             .filter { idx.contains(it.title, indexKeySize(it)) }
             .map { it.id }
             .toSet()
+        if (_filter.value == FilterMode.NEW) regroup()
+        if (_pending.value.isNotEmpty()) {
+            _pending.value = _pending.value.filterNot { it.id in _downloadedIds.value }
+        }
     }
 
     /** 索引键里的大小：原图用真实大小；RAW 无原图用 -1（与 ImportManager 一致）。 */
@@ -489,8 +565,11 @@ class DeviceViewModel(app: Application) : AndroidViewModel(app) {
         _selected.value = if (cur.contains(id)) cur - id else cur + id
     }
 
-    fun selectAll() {
-        _selected.value = _groups.value.flatMap { it.items }.map { it.id }.toSet()
+    fun selectNewPhotos() {
+        val saved = _downloadedIds.value
+        val active = imports.tasks.value.filterNot { it.isFinished }.mapTo(HashSet()) { it.id }
+        _selected.value = _selected.value + _groups.value.flatMap { it.items }
+            .map { it.id }.filterNot { it in saved || it in active }.toSet()
     }
 
     fun clearSelection() {
@@ -500,7 +579,7 @@ class DeviceViewModel(app: Application) : AndroidViewModel(app) {
     /** 当前选中的条目（提交导入用）。 */
     fun selectedItems(): List<DlnaItem> {
         val ids = _selected.value
-        return _groups.value.flatMap { it.items }.filter { ids.contains(it.id) }
+        return _allFiles.value.filter { it.id in ids }
     }
 
     /**
@@ -523,11 +602,23 @@ class DeviceViewModel(app: Application) : AndroidViewModel(app) {
         val extras = listOf(
             "状态" to _status.value,
             "阶段" to _phase.value.name,
-            "DLNA 设备" to (if (repo.friendlyName.isEmpty()) "(未知)" else repo.friendlyName),
+            "连接方式" to when {
+                repo.usbId != null -> "USB 相机"
+                repo.wired -> "读卡器"
+                repo.isReady -> "Wi-Fi"
+                else -> "未连接"
+            },
+            "设备" to (if (repo.friendlyName.isEmpty()) "(未知)" else repo.friendlyName),
             "相机身份" to _cameraKey.value.ifEmpty { "(未识别)" },
             "Wi-Fi SSID" to (w.ssid ?: if (w.connected) "(系统未提供)" else "(未连接)"),
+            "Wi-Fi IPv4" to (w.localIp ?: "未获取"),
+            "Wi-Fi IPv4 网关" to (w.gateway ?: "未获取"),
+            "本地网络权限" to if (android.os.Build.VERSION.SDK_INT < 37) "无需单独申请"
+                else if (sonnyApp.checkSelfPermission("android.permission.ACCESS_LOCAL_NETWORK") ==
+                    android.content.pm.PackageManager.PERMISSION_GRANTED) "已允许" else "未授权",
+            "Wi-Fi 已验证联网" to if (w.validated) "是" else "否",
             "判为相机热点" to if (w.looksLikeCamera) "是" else "否",
-            "照片总数" to all.size.toString(),
+            "影像总数" to all.size.toString(),
             "可下原图" to all.count { it.canDownloadOriginal }.toString(),
             "当前显示" to _groups.value.sumOf { it.items.size }.toString(),
             "筛选模式" to _filter.value.name,
@@ -535,7 +626,7 @@ class DeviceViewModel(app: Application) : AndroidViewModel(app) {
             "批次总数" to imports.batches.value.size.toString(),
             "缩略图缓存" to thumbStats(),
             "保存位置" to (imports.saveTreeUri.value?.let { "自选目录" }
-                ?: "系统相册 Pictures/SonnyLink"),
+                ?: "系统相册 · Pictures/SonnyLink 与 Movies/SonnyLink"),
             "下载并发" to imports.concurrency.value.toString(),
         )
         return Diagnostics.build(getApplication(), repo.logText(), extras)
@@ -578,9 +669,14 @@ class DeviceViewModel(app: Application) : AndroidViewModel(app) {
                 }
             }
 
-            val url = item.thumbnailUrl ?: item.previewUrl ?: return@withPermit null
+            val url = item.thumbnailUrl ?: item.previewUrl?.takeIf {
+                !item.isVideo && (it != item.originalUrl || item.originalSize in 1..8_388_608L)
+            } ?: return@withPermit null
             val t0 = System.currentTimeMillis()
-            val bmp = withContext(Dispatchers.IO) { decodeThumb(url) }
+            val bmp = withContext(Dispatchers.IO) {
+                if (imports.isActive) backgroundThumbGate.withPermit { decodeThumb(url) }
+                else decodeThumb(url)
+            }
             lastNetMs = System.currentTimeMillis() - t0
             if (bmp != null) {
                 thumbCache.put(key, bmp)
@@ -602,12 +698,12 @@ class DeviceViewModel(app: Application) : AndroidViewModel(app) {
 
     /** 缓存键带相机身份：换机后同一 itemId 不会命中别人的图。 */
     private fun thumbKey(id: String): String =
-        if (_cameraKey.value.isEmpty()) id else _cameraKey.value + "#" + id
+        sessionItems[id]?.let { "${_cameraKey.value}#$id#${it.date}#${it.title}#${it.originalSize}" } ?: id
 
     /** 缩略图缓存文件：用带相机身份的 key 的 hash 当文件名，避免非法字符。 */
     private fun thumbFile(id: String): java.io.File {
         if (!thumbDir.exists()) thumbDir.mkdirs()
-        return java.io.File(thumbDir, Integer.toHexString(thumbKey(id).hashCode()) + ".jpg")
+        return java.io.File(thumbDir, sourceKey(thumbKey(id)) + ".jpg")
     }
 
     /**
@@ -629,7 +725,7 @@ class DeviceViewModel(app: Application) : AndroidViewModel(app) {
     fun thumbStats(): String {
         val disk = try { thumbDir.list()?.size ?: 0 } catch (e: Exception) { 0 }
         return "缩略图 内存 " + hitsMem + " · 磁盘 " + hitsDisk + " · 网络 " + hitsNet +
-            " · 上次网络 " + lastNetMs + "ms · 磁盘已有 " + disk + " 张"
+            " · 上次网络 " + lastNetMs + "ms · 磁盘已有 " + disk + " 项"
     }
 
     /**
@@ -637,7 +733,17 @@ class DeviceViewModel(app: Application) : AndroidViewModel(app) {
      */
     private suspend fun decodeThumb(url: String): Bitmap? {
         return try {
-            val bytes = repo.openStream(url)?.use { it.readBytes() } ?: return null
+            val bytes = repo.openStream(url)?.use { input ->
+                val output = java.io.ByteArrayOutputStream()
+                val buffer = ByteArray(32768)
+                while (true) {
+                    val n = input.read(buffer)
+                    if (n < 0) break
+                    if (n == 0 || n + output.size() > 8 * 1024 * 1024) return null
+                    output.write(buffer, 0, n)
+                }
+                output.toByteArray()
+            } ?: return null
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
             val opts = BitmapFactory.Options().apply {
@@ -650,13 +756,13 @@ class DeviceViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** 取能让两边都不小于 target 的最大 2 的幂。 */
+    /** 按长边降采样，全景图也限制内存。 */
     private fun sampleFor(w: Int, h: Int, target: Int): Int {
         if (w <= 0 || h <= 0) return 1
         var s = 1
         var ww = w
         var hh = h
-        while (ww / 2 >= target && hh / 2 >= target) {
+        while (ww / 2 >= target || hh / 2 >= target) {
             ww /= 2
             hh /= 2
             s *= 2
@@ -665,7 +771,9 @@ class DeviceViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     // 缩略图缓存
-    private val thumbGate = Semaphore(10)
+    // 缩略图和原图共享相机带宽，避免快速滚动挤占导入。
+    private val thumbGate = Semaphore(3)
+    private val backgroundThumbGate = Semaphore(1)
     private val thumbCache = object : LruCache<String, Bitmap>(24 * 1024 * 1024) {
         override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount
     }
@@ -677,7 +785,6 @@ class DeviceViewModel(app: Application) : AndroidViewModel(app) {
     @Volatile private var lastNetMs = 0L
 
     val savedSsid: String get() = prefs.getString("ssid", "") ?: ""
-    val savedPass: String get() = prefs.getString("pass", "") ?: ""
 
     /** 前台取原图（预览页用）：边拉边报进度，完成后把文件路径回调给 UI。 */
     fun fetchOriginal(
@@ -692,7 +799,9 @@ class DeviceViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     override fun onCleared() {
+        imports.detachRepository()
         repo.disconnect()
+        usb.release()
         super.onCleared()
     }
 
@@ -701,7 +810,6 @@ class DeviceViewModel(app: Application) : AndroidViewModel(app) {
         private const val THUMB_TARGET_PX = 256
 
         /** 目录递归深度上限，防止相机返回环状结构。 */
-        private const val MAX_DEPTH = 4
 
         /** 自动检测冷却（毫秒）。 */
         private const val AUTO_COOLDOWN_MS = 3_000L

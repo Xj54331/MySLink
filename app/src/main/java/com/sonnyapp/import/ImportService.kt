@@ -1,5 +1,6 @@
 package com.sonnyapp.import
 
+import android.app.PendingIntent
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -10,12 +11,14 @@ import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import com.sonnyapp.SonnyApp
-import com.sonnyapp.core.importer.ImportState
+import com.sonnyapp.core.importer.RateSampler
+import com.sonnyapp.core.importer.transferProgress
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.flow.combine
 
 /**
  * 导入前台服务：批量下载期间保活 + 系统通知进度。
@@ -31,8 +34,6 @@ class ImportService : Service() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var collectJob: kotlinx.coroutines.Job? = null
-    private var lastRateAt = 0L
-    private var lastDone = 0L
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -40,56 +41,35 @@ class ImportService : Service() {
         startAsForeground()
 
         val manager = (application as SonnyApp).imports
+        when (intent?.action) {
+            PAUSE -> manager.setPaused(true)
+            RESUME -> manager.setPaused(false)
+        }
         // 每次 startForegroundService 都会走到这里：先撤掉上一个收集器，
         // 否则多次提交会叠加多个 collect 循环，通知被重复刷、协程泄漏。
         collectJob?.cancel()
         collectJob = scope.launch {
-            var startedAt = System.currentTimeMillis()
-            manager.tasks.collect { tasks ->
+            val sampler = RateSampler(now = android.os.SystemClock::elapsedRealtime)
+            combine(manager.tasks, manager.paused) { tasks, paused -> tasks to paused }.collect { (tasks, paused) ->
                 if (tasks.isEmpty()) {
                     stopSelf()
                     return@collect
                 }
-                val doneCount = tasks.count { it.state == ImportState.DONE }
-                val failedCount = tasks.count { it.state == ImportState.FAILED }
-                val running = tasks.count { it.state == ImportState.RUNNING }
-                val doneBytes = tasks.sumOf {
-                    if (it.state == ImportState.DONE) it.totalBytes.coerceAtLeast(0)
-                    else it.doneBytes.coerceAtLeast(0)
-                }
-                val totalBytes = tasks.sumOf { it.totalBytes.coerceAtLeast(0) }
-
-                // 聚合速率：500ms 窗口；首个样本只记基准，避免除以巨大 dt 产生尖峰
-                val now = System.currentTimeMillis()
-                var rate = 0L
-                if (lastRateAt == 0L) {
-                    lastRateAt = now
-                    lastDone = doneBytes
-                } else if (now - lastRateAt >= 500) {
-                    rate = (doneBytes - lastDone) * 1000L / (now - lastRateAt).coerceAtLeast(1)
-                    lastRateAt = now
-                    lastDone = doneBytes
-                }
-
-                val allFinished = tasks.all { it.isFinished }
-                if (allFinished) {
+                val summary = tasks.transferProgress()
+                val rate = sampler.update(summary.bytes)
+                if (tasks.all { it.isFinished }) {
                     val label = manager.latestBatch()?.containerLabel
-                    val text = "完成 $doneCount" +
-                        (if (failedCount > 0) " · 未完成 $failedCount" else "") +
-                        (if (label != null) " · 保存在 $label" else "")
-                    notify(buildNotification(text, if (totalBytes > 0) 100 else 0, 100, silent = true))
-                    // 完成后停留 3 秒再退，让用户看清结果
-                    if (now - startedAt > 3000 || failedCount == 0) {
-                        stopSelf()
-                    }
+                    val text = "完成 ${summary.saved}" +
+                        (if (summary.failed > 0) " · 未完成 ${summary.failed}" else "") +
+                        (if (summary.saved > 0 && label != null) " · 保存在 $label" else "")
+                    notify(buildNotification(text, 100, 100, silent = true))
+                    stopSelf(startId)
                 } else {
-                    val pct = if (totalBytes > 0) {
-                        (doneBytes * 100 / totalBytes).toInt().coerceIn(0, 100)
-                    } else 0
-                    val text = "正在导入 ${doneCount + running}/" +
-                        (doneCount + failedCount + running) +
-                        (if (rate > 0) " · ${humanRate(rate)}" else "")
-                    notify(buildNotification(text, pct, 100, silent = false))
+                    val text = (if (paused) "队列暂停 " else "正在导入 ") + "${summary.saved}/${summary.count}" +
+                        (if (summary.failed > 0) " · 失败 ${summary.failed}" else "") +
+                        (if (rate > 0) " · ${RateSampler.humanRate(rate)}" else "")
+                    val max = if (summary.total == null) 0 else 100
+                    notify(buildNotification(text, (summary.fraction * 100).toInt(), max, silent = false, paused = paused))
                 }
             }
         }
@@ -121,9 +101,9 @@ class ImportService : Service() {
             nm.createNotificationChannel(
                 NotificationChannel(
                     CHANNEL_ID,
-                    "照片导入",
+                    "影像导入",
                     NotificationManager.IMPORTANCE_LOW,
-                ).apply { description = "从相机下载照片时显示进度" },
+                ).apply { description = "从相机导入文件时显示进度" },
             )
         }
     }
@@ -133,16 +113,26 @@ class ImportService : Service() {
         progress: Int,
         max: Int,
         silent: Boolean,
+        paused: Boolean = false,
     ): Notification {
+        val flags = PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        val open = Intent(this, com.sonnyapp.MainActivity::class.java)
+            .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
         val builder = NotificationCompat.Builder(this, CHANNEL_ID)
+            .setContentIntent(PendingIntent.getActivity(this, 0, open, flags))
             .setSmallIcon(android.R.drawable.stat_sys_download)
             .setContentTitle("SonnyLink")
             .setContentText(text)
             .setOnlyAlertOnce(true)
             .setOngoing(!silent)
             .setPriority(NotificationCompat.PRIORITY_LOW)
+        if (!silent) {
+            val request = Intent(this, ImportService::class.java).setAction(if (paused) RESUME else PAUSE)
+            builder.addAction(if (paused) android.R.drawable.ic_media_play else android.R.drawable.ic_media_pause,
+                if (paused) "继续队列" else "暂停队列", PendingIntent.getService(this, 1, request, flags))
+        }
         if (!silent && max > 0) builder.setProgress(max, progress, false)
-        else if (silent) builder.setProgress(0, 0, false)
+        else builder.setProgress(0, 0, !silent)
         return builder.build()
     }
 
@@ -151,10 +141,9 @@ class ImportService : Service() {
         super.onDestroy()
     }
 
-    private fun humanRate(bytesPerSecond: Long): String =
-        com.sonnyapp.core.importer.RateSampler.humanRate(bytesPerSecond)
-
     companion object {
+        private const val PAUSE = "com.sonnyapp.PAUSE"
+        private const val RESUME = "com.sonnyapp.RESUME"
         private const val CHANNEL_ID = "import"
         private const val NOTIFICATION_ID = 42
     }

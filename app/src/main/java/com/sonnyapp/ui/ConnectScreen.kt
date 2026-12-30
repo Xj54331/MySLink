@@ -8,7 +8,26 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import android.net.Uri
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.sp
+import com.sonnyapp.R
+import com.sonnyapp.theme.LocalSonnyPalette
+import com.sonnyapp.theme.AccentSoft
+import com.sonnyapp.theme.Ink3
+import com.sonnyapp.core.importer.ImportBatch
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -23,7 +42,6 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -42,9 +60,7 @@ import androidx.compose.ui.unit.dp
 import com.sonnyapp.device.CameraPhase
 import com.sonnyapp.device.DeviceViewModel
 import com.sonnyapp.theme.Accent
-import com.sonnyapp.theme.ErrorRed
 import com.sonnyapp.theme.Ink1
-import com.sonnyapp.theme.Ink2
 import com.sonnyapp.theme.SonnyType
 import com.sonnyapp.theme.TextHi
 import com.sonnyapp.theme.TextLo
@@ -61,7 +77,8 @@ import com.sonnyapp.theme.TextMid
 @Composable
 fun ConnectPane(
     vm: DeviceViewModel,
-    onGotoImported: () -> Unit,
+    onMonitor: () -> Unit,
+    onOpenBatch: (String) -> Unit,
 ) {
     val context = LocalContext.current
     val phase by vm.phase.collectAsState()
@@ -69,6 +86,24 @@ fun ConnectPane(
     val status by vm.status.collectAsState()
     val wifi by vm.wifiState.collectAsState()
     var helpOpen by remember { mutableStateOf(false) }
+    var showReport by remember { mutableStateOf(false) }
+    val localPermission = "android.permission.ACCESS_LOCAL_NETWORK"
+    val localBlocked = android.os.Build.VERSION.SDK_INT >= 37 &&
+        context.checkSelfPermission(localPermission) != android.content.pm.PackageManager.PERMISSION_GRANTED
+    val reader = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { tree ->
+        if (tree != null) vm.openSource(tree)
+    }
+    var forMonitor by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(false) }
+    val localLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) { if (forMonitor) onMonitor() else vm.detectOnCurrentNetwork() }
+        else Toast.makeText(context, "可在系统设置中检查本地网络权限", Toast.LENGTH_LONG).show()
+    }
+
+    fun connectWifi(monitor: Boolean = false) {
+        forMonitor = monitor
+        if (localBlocked) localLauncher.launch(localPermission)
+        else if (monitor) onMonitor() else vm.detectOnCurrentNetwork()
+    }
 
     // Android 13+ 读热点名需要「附近的设备」权限。第一次真正要用时再要，
     // 并且拒绝后什么都不影响 —— 仍可直接在当前网络上检测。
@@ -89,134 +124,140 @@ fun ConnectPane(
         }
     }
 
-    Box(Modifier.fillMaxSize()) {
-    Column(
-        Modifier.fillMaxSize().verticalScroll(rememberScrollState())
-            .padding(horizontal = 16.dp),
-    ) {
-        Spacer(Modifier.height(8.dp))
-        Text("连接相机", style = SonnyType.pageTitle, color = TextHi)
-        Spacer(Modifier.height(6.dp))
-        Text(
-            "相机一次只能跑一种模式。先在相机上打开「发送到智能手机」，手机再连它的热点。",
-            style = SonnyType.aux, color = TextLo,
-        )
-
-        Spacer(Modifier.height(18.dp))
-        WifiStatusCard(
-            ssid = wifi.ssid,
-            connected = wifi.connected,
-            looksLikeCamera = wifi.looksLikeCamera,
-        )
-
-        Spacer(Modifier.height(16.dp))
-
-        when (phase) {
-            CameraPhase.DISCOVERING, CameraPhase.CHECKING -> {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(18.dp),
-                        color = Accent, strokeWidth = 2.dp,
-                    )
-                    Spacer(Modifier.size(10.dp))
-                    Text(
-                        if (phase == CameraPhase.CHECKING) "正在检查网络…" else "正在查找相机…",
-                        style = SonnyType.body, color = TextHi,
-                    )
-                }
-                Spacer(Modifier.height(8.dp))
-                Text(
-                    "保持相机停留在「发送到智能手机」界面。查找通常需要几秒。",
-                    style = SonnyType.aux, color = TextLo,
-                )
-                Spacer(Modifier.height(14.dp))
-                OutlinedAction("打开 Wi-Fi 设置") { openWifiWithPermission() }
-            }
-
-            CameraPhase.NO_SERVICE -> {
-                Text(
-                    "已连接 Wi-Fi，暂未找到相机",
-                    style = SonnyType.sectionTitle, color = TextHi,
-                )
-                Spacer(Modifier.height(6.dp))
-                Text(
-                    "请让相机停留在「发送到智能手机」画面，然后点「再试一次」。",
-                    style = SonnyType.aux, color = TextLo,
-                )
-                Spacer(Modifier.height(14.dp))
-                PrimaryAction("再试一次") { vm.detectOnCurrentNetwork() }
-                Spacer(Modifier.height(8.dp))
-                OutlinedAction("打开 Wi-Fi 设置") { openWifiWithPermission() }
-            }
-
-            CameraPhase.DISCONNECTED -> {
-                Text("相机已断开", style = SonnyType.sectionTitle, color = TextHi)
-                Spacer(Modifier.height(6.dp))
-                Text(
-                    "已经导入的照片仍在「已导入」里，随时可以查看。",
-                    style = SonnyType.aux, color = TextLo,
-                )
-                Spacer(Modifier.height(14.dp))
-                PrimaryAction(if (busy) "正在重连…" else "重新连接", enabled = !busy) {
-                    vm.detectOnCurrentNetwork()
-                }
-                Spacer(Modifier.height(8.dp))
-                TextButton(onClick = onGotoImported) {
-                    Text("去「已导入」看本机照片", style = SonnyType.body, color = TextMid)
-                }
-            }
-
-            else -> {
-                StepGuide()
-                Spacer(Modifier.height(16.dp))
-                PrimaryAction("打开 Wi-Fi 设置") { openWifiWithPermission() }
-                Spacer(Modifier.height(8.dp))
-                TextButton(onClick = { vm.detectOnCurrentNetwork() }, enabled = !busy) {
-                    Text(
-                        "已连好，检测当前网络",
-                        style = SonnyType.body, color = TextMid,
-                    )
-                }
-            }
-        }
-
-        Spacer(Modifier.height(10.dp))
-        Text(
-            "Android 13 起读取热点名需要「附近的设备」权限。拒绝也不影响检测 —— " +
-                "点「已连好，检测当前网络」照样能连。",
-            style = SonnyType.meta, color = TextLo.copy(alpha = 0.8f),
-        )
-
-        Spacer(Modifier.height(14.dp))
-        Text(
-            "连接帮助 · 手动输入 SSID / 地址 · 诊断日志",
-            style = SonnyType.meta, color = TextMid,
-            modifier = Modifier.clip(RoundedCornerShape(50))
-                .background(Ink1)
-                .clickable { helpOpen = true }
-                .padding(horizontal = 14.dp, vertical = 8.dp),
-        )
-
-        // 状态行只补充「上面没说过」的信息。
-        // 未找到 / 已断开这几种状态，标题和说明已经把话说完了，
-        // 再重复一遍只会让人以为出了第二个问题。
-        val statusAddsInfo = status.isNotBlank() &&
-            phase != CameraPhase.NO_SERVICE &&
-            phase != CameraPhase.DISCONNECTED &&
-            phase != CameraPhase.CHECKING &&
-            phase != CameraPhase.DISCOVERING
-        if (statusAddsInfo) {
-            Spacer(Modifier.height(10.dp))
+    val batches by vm.batches.collectAsState()
+    val recent = remember(batches) { batches.firstOrNull { b -> b.records.any { it.ok } } }
+    val dark = LocalSonnyPalette.current.dark
+    val looking = phase == CameraPhase.DISCOVERING || phase == CameraPhase.CHECKING
+    val retry = phase == CameraPhase.NO_SERVICE || phase == CameraPhase.DISCONNECTED
+    val primaryWifi = !wifi.connected
+    BoxWithConstraints(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
+        val artHeight = (maxHeight * 0.31f).coerceIn(116.dp, 246.dp)
+        Column(
+            Modifier.widthIn(max = 500.dp).fillMaxSize()
+                .verticalScroll(rememberScrollState()).padding(horizontal = 22.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            CameraArt(Modifier.fillMaxWidth().height(artHeight))
+            Spacer(Modifier.height(12.dp))
             Text(
-                status,
-                style = SonnyType.meta,
-                color = if (phase == CameraPhase.NO_SERVICE) ErrorRed else TextLo,
-                maxLines = 3, overflow = TextOverflow.Ellipsis,
+                when {
+                    looking -> "正在查找相机"
+                    phase == CameraPhase.NO_SERVICE -> "连接 A7R2"
+                    phase == CameraPhase.DISCONNECTED -> "相机已断开"
+                    else -> "连接 A7R2"
+                },
+                style = SonnyType.pageTitle.copy(fontSize = 30.sp, lineHeight = 40.sp), color = TextHi,
             )
+            Spacer(Modifier.height(6.dp))
+            Text(
+                when {
+                    looking -> "请让相机停留在「发送到智能手机」界面"
+                    retry && !wifi.connected -> "手机已断开 Wi-Fi，请重新连接相机的 DIRECT- 热点"
+                    retry -> "请在相机上选「发送到智能手机 → 在智能手机上选择」，保持连接 DIRECT- 热点"
+                    primaryWifi -> "在相机上选择「发送到智能手机」，再连接相机热点"
+                    else -> "在相机上选择「发送到智能手机」"
+                },
+                style = SonnyType.body, color = TextMid, textAlign = TextAlign.Center,
+            )
+            Spacer(Modifier.height(14.dp))
+            Row(
+                Modifier.fillMaxWidth().clip(CircleShape)
+                    .background(if (dark) androidx.compose.ui.graphics.Color.Transparent else AccentSoft)
+                    .clickable(enabled = !busy) { openWifiWithPermission() }
+                    .padding(horizontal = 14.dp, vertical = 11.dp),
+                horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically,
+            ) {
+                WifiGlyph(Modifier.size(22.dp))
+                Spacer(Modifier.width(10.dp))
+                Text(
+                    wifi.ssid?.takeIf { it.isNotBlank() }
+                        ?: when {
+                            !wifi.connected -> "尚未连接 Wi-Fi"
+                            wifi.gateway != null -> "Wi-Fi 网关 · ${wifi.gateway}"
+                            else -> "Wi-Fi 已连接 · 热点名不可见"
+                        },
+                    style = SonnyType.bodyStrong, color = TextHi, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Spacer(Modifier.height(14.dp))
+            Button(
+                onClick = { if (primaryWifi) openWifiWithPermission() else connectWifi() },
+                enabled = !busy,
+                shape = if (dark) RoundedCornerShape(12.dp) else CircleShape,
+                modifier = Modifier.fillMaxWidth().height(54.dp),
+            ) {
+                if (looking) {
+                    CircularProgressIndicator(Modifier.size(18.dp), color = Accent, strokeWidth = 2.dp)
+                    Spacer(Modifier.width(10.dp))
+                }
+                Text(when {
+                    looking -> "正在检测…"
+                    busy -> "正在打开设备…"
+                    primaryWifi -> "打开 Wi-Fi 设置"
+                    localBlocked -> "允许本地网络并检测"
+                    retry -> "重新检测"
+                    else -> "检测当前 Wi-Fi"
+                }, style = SonnyType.sectionTitle)
+            }
+            Spacer(Modifier.height(10.dp))
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(8.dp)) {
+                listOf("USB 相机", "读卡器", "监视器").forEachIndexed { i, label ->
+                    androidx.compose.material3.Surface(
+                        modifier = Modifier.weight(1f).height(48.dp),
+                        shape = RoundedCornerShape(if (dark) 12.dp else 24.dp),
+                        color = if (dark) Ink1 else com.sonnyapp.theme.AccentSoft,
+                        enabled = !busy,
+                        onClick = {
+                            when (i) {
+                                0 -> vm.openSource()
+                                1 -> reader.launch(null)
+                                else -> connectWifi(monitor = true)
+                            }
+                        },
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Text(label, color = if (busy) TextMid else Accent, style = SonnyType.bodyStrong)
+                        }
+                    }
+                }
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                if (primaryWifi || retry || !wifi.looksLikeCamera) {
+                    TextButton(
+                        enabled = !busy,
+                        onClick = { if (primaryWifi) connectWifi() else openWifiWithPermission() },
+                    ) {
+                        Text(if (primaryWifi) "检测当前 Wi-Fi" else "切换 Wi-Fi", style = SonnyType.aux)
+                    }
+                }
+                TextButton(onClick = { helpOpen = true }) { Text("连接帮助", style = SonnyType.aux) }
+            }
+            if (phase == CameraPhase.IDLE && status.isNotBlank()) {
+                Text(status, style = SonnyType.aux, color = TextMid, textAlign = TextAlign.Center)
+            }
+            if (!busy && (retry || status.isNotBlank()) && wifi.connected) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (localBlocked) {
+                        TextButton(onClick = { connectWifi() }) {
+                            Text("允许本地网络", style = SonnyType.aux)
+                        }
+                    }
+                    TextButton(onClick = { showReport = true }) {
+                        Text("查看连接诊断", style = SonnyType.aux)
+                    }
+                }
+            }
+            if (recent != null) {
+                Spacer(Modifier.height(10.dp))
+                Spacer(Modifier.fillMaxWidth().height(1.dp).background(Ink3))
+                RecentShortcut(recent) { onOpenBatch(recent.id) }
+            }
+            Spacer(Modifier.height(12.dp))
         }
-        Spacer(Modifier.height(24.dp))
+        if (showReport) {
+            LogPanel(vm.buildDiag()) { showReport = false }
+        }
     }
-
     if (helpOpen) {
         // 用 Dialog 而不是就地叠加：连接帮助要覆盖底部导航与顶栏，
         // 否则最后一块内容会被导航栏压住。
@@ -235,95 +276,78 @@ fun ConnectPane(
             }
         }
     }
+}
+
+@Composable
+private fun CameraArt(modifier: Modifier) {
+    val dark = LocalSonnyPalette.current.dark
+    val accent = Accent
+    val line = TextLo
+    Box(modifier, contentAlignment = Alignment.Center) {
+        Canvas(Modifier.fillMaxSize()) {
+            if (dark) {
+                val halfWidth = minOf(size.width * 0.47f, size.height * 0.73f)
+                for (x in listOf(-1, 1)) for (y in listOf(-1, 1)) {
+                    val corner = center + Offset(x * halfWidth, y * size.height * 0.42f)
+                    drawLine(line, corner, corner - Offset(x * 16.dp.toPx(), 0f), 1.5.dp.toPx())
+                    drawLine(line, corner, corner - Offset(0f, y * 16.dp.toPx()), 1.5.dp.toPx())
+                }
+            } else {
+                for (r in listOf(0.47f, 0.37f, 0.27f)) {
+                    drawCircle(accent.copy(alpha = 0.065f), size.height * r)
+                }
+            }
+        }
+        if (!dark) WifiGlyph(Modifier.align(Alignment.TopCenter).padding(top = 12.dp).size(32.dp))
+        Image(
+            painterResource(if (dark) R.drawable.connect_dark else R.drawable.connect_light),
+            contentDescription = "A7R2",
+            modifier = Modifier.align(if (dark) Alignment.Center else Alignment.BottomCenter)
+                .fillMaxWidth(if (dark) 0.82f else 0.94f).fillMaxSize(if (dark) 0.84f else 0.78f),
+        )
     }
 }
 
 @Composable
-private fun WifiStatusCard(
-    ssid: String?,
-    connected: Boolean,
-    looksLikeCamera: Boolean,
-) {
+private fun WifiGlyph(modifier: Modifier) {
+    val tint = Accent
+    Canvas(modifier) {
+        val w = size.minDimension
+        val origin = Offset(center.x, size.height * 0.81f)
+        for (r in listOf(w * 0.34f, w * 0.60f)) {
+            drawArc(tint, 225f, 90f, false, origin - Offset(r, r), Size(r * 2, r * 2),
+                style = Stroke(w * 0.115f, cap = StrokeCap.Round))
+        }
+        drawCircle(tint, w * 0.09f, origin)
+    }
+}
+
+@Composable
+private fun RecentShortcut(batch: ImportBatch, onClick: () -> Unit) {
     Row(
-        Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(Ink1)
-            .padding(horizontal = 14.dp, vertical = 12.dp),
+        Modifier.fillMaxWidth().clickable(onClick = onClick).padding(vertical = 18.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
+        Box(Modifier.width(90.dp).height(58.dp), contentAlignment = Alignment.Center) {
+            val covers = remember(batch) { batch.succeeded.take(3) }
+            covers.forEachIndexed { i, record ->
+                val offset = i - (covers.size - 1) / 2f
+                Box(Modifier.padding(start = (offset.coerceAtLeast(0f) * 32).dp,
+                    end = ((-offset).coerceAtLeast(0f) * 32).dp)
+                    .size(52.dp).rotate(10f * offset).background(Ink1).padding(2.dp)) {
+                    val uri = Uri.parse(record.uri)
+                    if (com.sonnyapp.core.dlna.DlnaItem("", title = record.title).isVideo)
+                        com.sonnyapp.video.VideoThumb(uri, Modifier.fillMaxSize())
+                    else AlbumThumb(uri)
+                }
+            }
+        }
+        Spacer(Modifier.width(14.dp))
         Column(Modifier.weight(1f)) {
-            Text(
-                ssid?.let { "当前 Wi-Fi：$it" }
-                    ?: if (connected) "已连接 Wi-Fi（系统未提供名称）" else "未连接 Wi-Fi",
-                style = SonnyType.body, color = TextHi,
-                maxLines = 1, overflow = TextOverflow.Ellipsis,
-            )
-            Spacer(Modifier.height(4.dp))
-            Text(
-                when {
-                    looksLikeCamera -> "看起来是相机热点"
-                    connected -> "如果这就是相机热点，直接检测即可"
-                    else -> "请先在系统设置里连上相机的 DIRECT-… 热点"
-                },
-                style = SonnyType.meta,
-                color = if (looksLikeCamera) Accent else TextLo,
-            )
+            Text("最近导入", style = SonnyType.bodyStrong, color = TextHi)
+            Text("${batch.successCount} 项", style = SonnyType.aux, color = TextMid)
         }
-    }
-}
-
-@Composable
-private fun StepGuide() {
-    Column(
-        Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(Ink1)
-            .padding(horizontal = 16.dp, vertical = 12.dp),
-    ) {
-        GuideRow("1", "相机菜单 → 应用程序 → 发送到智能手机")
-        GuideRow("2", "手机 Wi-Fi 设置里连上相机的 DIRECT-… 热点")
-        GuideRow("3", "回到 App，自动检测")
-    }
-}
-
-@Composable
-private fun GuideRow(n: String, text: String) {
-    Row(Modifier.padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-        Column(
-            Modifier.size(22.dp).clip(CircleShape).background(Ink2),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.Center,
-        ) {
-            Text(n, style = SonnyType.meta, color = Accent)
-        }
-        Spacer(Modifier.size(12.dp))
-        Text(text, style = SonnyType.aux, color = TextMid)
-    }
-}
-
-@Composable
-private fun PrimaryAction(
-    text: String,
-    enabled: Boolean = true,
-    onClick: () -> Unit,
-) {
-    Button(
-        onClick = onClick,
-        enabled = enabled,
-        shape = RoundedCornerShape(14.dp),
-        modifier = Modifier.fillMaxWidth().height(52.dp),
-    ) {
-        Text(text, style = SonnyType.body)
-    }
-}
-
-@Composable
-private fun OutlinedAction(text: String, onClick: () -> Unit) {
-    Button(
-        onClick = onClick,
-        shape = RoundedCornerShape(14.dp),
-        colors = ButtonDefaults.buttonColors(
-            containerColor = Ink2, contentColor = TextHi,
-        ),
-        modifier = Modifier.fillMaxWidth().height(52.dp),
-    ) {
-        Text(text, style = SonnyType.body)
+        Text("查看本次 ›", style = SonnyType.aux, color = Accent)
     }
 }
 

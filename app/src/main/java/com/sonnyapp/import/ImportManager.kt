@@ -20,7 +20,14 @@ import com.sonnyapp.core.importer.ImportTarget
 import com.sonnyapp.core.importer.ImportTask
 import com.sonnyapp.core.importer.TargetKind
 import com.sonnyapp.device.DeviceRepository
+import com.sonnyapp.device.mediaMime
+import com.sonnyapp.device.copyChunks
+import com.sonnyapp.device.resumeKey
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -69,6 +76,49 @@ class ImportManager(context: Context) {
 
     /** DLNA 条目引用表（任务 id -> 条目），供 performer 解析下载 URL。 */
     private val itemsById = ConcurrentHashMap<String, DlnaItem>()
+    private val destinations = ConcurrentHashMap<String, String>()
+    private val batchCameras = ConcurrentHashMap<String, String>()
+    private val recovery = ctx.getSharedPreferences("sonny_pending_v1", 0)
+    private val lock = Any()
+
+    val publishing = queue.publishing
+    val paused: StateFlow<Boolean> = queue.paused
+    fun setPaused(value: Boolean) = queue.setPaused(value)
+
+    fun cancelItem(id: String) {
+        val task = queue.cancelItem(id) ?: return
+        val item = itemsById[id]
+        if (item != null) forget(task.batchId, item)
+        scope.launch { fail(task, "已取消", retryable = true, item = item) }
+    }
+
+    // Store fingerprints only. A session URL, USB permission or password must never be replayed.
+    private fun rememberPending(batchId: String, items: List<DlnaItem>) = synchronized(lock) {
+        val camera = batchCameras[batchId]?.takeIf { it.isNotBlank() } ?: return@synchronized
+        val keys = recovery.getStringSet("pending", null).orEmpty().toMutableSet()
+        items.mapTo(keys) { it.resumeKey(camera) }
+        recovery.edit().putStringSet("pending", keys).apply()
+    }
+
+    private fun forget(batchId: String, item: DlnaItem) = synchronized(lock) {
+        val camera = batchCameras[batchId] ?: return@synchronized
+        val keys = recovery.getStringSet("pending", null).orEmpty().toMutableSet()
+        if (keys.remove(item.resumeKey(camera))) recovery.edit().putStringSet("pending", keys).apply()
+    }
+
+    fun recoverable(camera: String, items: List<DlnaItem>): List<DlnaItem> {
+        val saved = recovery.getStringSet("pending", null).orEmpty()
+        if (camera.isBlank() || saved.isEmpty()) return emptyList()
+        val active = tasks.value.filterNot { it.isFinished }.mapTo(HashSet()) { it.id }
+        return items.filter { it.id !in active && it.resumeKey(camera) in saved &&
+            !downloadedIndex.contains(it.title, indexKeySize(it)) }
+    }
+
+    fun discard(camera: String, items: List<DlnaItem>) = synchronized(lock) {
+        val keys = recovery.getStringSet("pending", null).orEmpty().toMutableSet()
+        for (item in items) keys.remove(item.resumeKey(camera))
+        recovery.edit().putStringSet("pending", keys).apply()
+    }
 
     @Volatile
     private var repo: DeviceRepository? = null
@@ -97,8 +147,11 @@ class ImportManager(context: Context) {
         refreshBatches()
     }
 
+    private var previews: com.sonnyapp.preview.PreviewLoader? = null
+
     /** 关联当前相机会话（连接成功时调用）。 */
-    fun attachRepository(r: DeviceRepository) {
+    fun attachRepository(r: DeviceRepository, previewLoader: com.sonnyapp.preview.PreviewLoader) {
+        previews = previewLoader
         repo = r
     }
 
@@ -107,8 +160,17 @@ class ImportManager(context: Context) {
      * 注意：批次结果不受影响 —— 已成功的记录仍在历史里。
      */
     fun detachRepository() {
-        queue.cancelAll("连接已断开")
+        val pending = queue.cancelAll("连接已断开")
         repo = null
+        previews = null
+        if (pending.isNotEmpty()) {
+            val interrupted = pending.map { it to itemsById[it.id] }
+            scope.launch {
+                for ((task, item) in interrupted) {
+                    fail(task, "连接已断开", retryable = true, item = item)
+                }
+            }
+        }
     }
 
     /**
@@ -118,15 +180,24 @@ class ImportManager(context: Context) {
      */
     fun enqueue(items: List<DlnaItem>): EnqueueOutcome {
         downloadedIndex.ensureLoaded()
+        if (repo?.isReady != true) return EnqueueOutcome(0, null, currentLabel(), currentKind())
+        val active = tasks.value.filterNot { it.isFinished }.mapTo(HashSet()) { it.id }
         val fresh = items.filterNot {
-            downloadedIndex.contains(it.title, indexKeySize(it))
+            it.id in active || downloadedIndex.contains(it.title, indexKeySize(it))
         }
         if (fresh.isEmpty()) {
             return EnqueueOutcome(0, null, currentLabel(), currentKind())
         }
         val batchId = UUID.randomUUID().toString()
+        batchCameras[batchId] = repo?.deviceKey.orEmpty()
+        destinations[batchId] = _saveTreeUri.value.orEmpty()
         val kind = currentKind()
-        val label = currentLabel()
+        val label = when {
+            _saveTreeUri.value != null -> currentLabel()
+            fresh.all { it.isVideo } -> "相册 · Movies/SonnyLink"
+            fresh.any { it.isVideo } -> "系统相册 · 图片与视频"
+            else -> currentLabel()
+        }
         history.startBatch(batchId, System.currentTimeMillis(), kind, label)
         val accepted = submitInto(fresh, batchId)
         refreshBatches()
@@ -138,12 +209,19 @@ class ImportManager(context: Context) {
      *
      * @return 重新入队的数量；0 = 没有可解析的失败项（需要先连回原相机）。
      */
-    fun retryFailed(batchId: String): Int {
-        val batch = history.batch(batchId) ?: return 0
-        val failedKeys = batch.failed.mapTo(HashSet()) { it.sourceKey }
-        if (failedKeys.isEmpty()) return 0
-        val items = itemsById.values.filter {
-            ImportHistory.sourceKey(it.title, indexKeySize(it)) in failedKeys
+    fun retryFailed(batchId: String, sessionItems: Map<String, DlnaItem>, itemId: String? = null): Int {
+        val camera = repo ?: return 0
+        if (!camera.isReady || camera.deviceKey != batchCameras[batchId]) return 0
+        val items = tasks.value.mapNotNull { task ->
+            if ((itemId != null && task.id != itemId) || task.batchId != batchId || task.state != com.sonnyapp.core.importer.ImportState.FAILED) {
+                return@mapNotNull null
+            }
+            val original = itemsById[task.id] ?: return@mapNotNull null
+            sessionItems[task.id]?.takeIf {
+                it.title == original.title && it.date == original.date &&
+                    it.originalSize == original.originalSize && it.downloadIsOriginal == original.downloadIsOriginal &&
+                    !downloadedIndex.contains(it.title, indexKeySize(it))
+            }
         }
         if (items.isEmpty()) return 0
         val n = submitInto(items, batchId)
@@ -159,7 +237,13 @@ class ImportManager(context: Context) {
         _batches.value = history.all()
     }
 
-    fun clearFinished() = queue.clearFinished()
+    fun clearFinished(batchId: String) {
+        queue.clearFinished(batchId)
+        val remaining = tasks.value
+        itemsById.keys.retainAll(remaining.mapTo(HashSet()) { it.id })
+        batchCameras.keys.retainAll(remaining.mapTo(HashSet()) { it.batchId })
+        destinations.keys.retainAll(batchCameras.keys)
+    }
 
     fun setConcurrency(n: Int) {
         _concurrency.value = n.coerceIn(1, 8)
@@ -178,8 +262,8 @@ class ImportManager(context: Context) {
                 val resolver = ctx.contentResolver
                 val sel = "${MediaStore.MediaColumns.RELATIVE_PATH} LIKE ? AND " +
                     "${MediaStore.MediaColumns.IS_PENDING}=1"
-                val args = arrayOf("Pictures/SonnyLink%")
-                val n = resolver.delete(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, sel, args)
+                val n = resolver.delete(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, sel, arrayOf("$RELATIVE_DIR/")) +
+                    resolver.delete(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, sel, arrayOf("$VIDEO_DIR/"))
                 if (n > 0) Log.i(TAG, "清理残留 IS_PENDING 条目 $n 个")
             } catch (e: Exception) {
                 Log.w(TAG, "清理 IS_PENDING 失败: " + e.message)
@@ -201,6 +285,7 @@ class ImportManager(context: Context) {
             )
         }
         for (item in items) itemsById[item.id] = item
+        rememberPending(batchId, items)
         val result = queue.submit(tasks)
         if (result.accepted > 0) {
             queue.start(performer)
@@ -220,12 +305,14 @@ class ImportManager(context: Context) {
             ?: return@Performer fail(task, "相机没有提供可下载的资源", retryable = false)
 
         val result = try {
-            val tree = _saveTreeUri.value
+            val tree = destinations[task.batchId]?.takeIf { it.isNotBlank() }
             if (tree != null) {
-                downloadToTree(r, item, url, Uri.parse(tree), onProgress)
+                downloadToTree(task, r, item, url, Uri.parse(tree), onProgress)
             } else {
-                downloadToMediaStore(r, item, url, onProgress)
+                downloadToMediaStore(task, r, item, url, onProgress)
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Log.w(TAG, "写入失败: " + e.message)
             WriteResult.Failed("写入失败：" + (e.message ?: e.javaClass.simpleName), retryable = true)
@@ -248,8 +335,9 @@ class ImportManager(context: Context) {
                     ),
                 )
                 downloadedIndex.add(item.title, indexKeySize(item))
+                forget(task.batchId, item)
                 refreshBatches()
-                val note = (if (item.downloadIsOriginal) "原图 " else "预览图 ") +
+                val note = (if (item.downloadIsOriginal) "原文件 " else "预览图 ") +
                     ImportQueue.humanSize(result.bytes)
                 ImportOutcome.Success(result.bytes, note)
             }
@@ -257,8 +345,12 @@ class ImportManager(context: Context) {
         }
     }
 
-    private fun fail(task: ImportTask, reason: String, retryable: Boolean): ImportOutcome {
-        val item = itemsById[task.id]
+    private fun fail(
+        task: ImportTask,
+        reason: String,
+        retryable: Boolean,
+        item: DlnaItem? = itemsById[task.id],
+    ): ImportOutcome {
         if (task.batchId.isNotEmpty()) {
             history.add(
                 ImportRecord(
@@ -301,7 +393,33 @@ class ImportManager(context: Context) {
     private fun DlnaItem.previewSize(): Long =
         resources.firstOrNull { it.isPreviewLarge }?.sizeBytes ?: -1L
 
+    /** 命中已校验的原图时直接复制；缓存被系统清理时回退到相机。 */
+    private suspend fun writePhoto(
+        r: DeviceRepository,
+        item: DlnaItem,
+        url: String,
+        out: java.io.OutputStream,
+        onProgress: (Long) -> Unit,
+        onLength: (Long) -> Unit,
+    ): Long {
+        val cached = previews?.originalFile(item)?.takeIf { item.originalSize > 0 }
+        val input = cached?.let {
+            try { it.inputStream() } catch (_: java.io.FileNotFoundException) { null }
+        }
+        if (input == null) return r.downloadTo(url, out, onProgress, onLength)
+        val context = currentCoroutineContext()
+        val written = input.use {
+            context.ensureActive()
+            copyChunks(it, out) { done -> context.ensureActive(); onProgress(done) }
+        }
+        context.ensureActive()
+        onLength(item.originalSize)
+        onProgress(written)
+        return written
+    }
+
     private suspend fun downloadToMediaStore(
+        task: ImportTask,
         r: DeviceRepository,
         item: DlnaItem,
         url: String,
@@ -311,26 +429,34 @@ class ImportManager(context: Context) {
         val name = saveName(item)
         // 拍摄时间在 insert 时就带上：MediaStore 对 pending 条目的 datetaken
         // 更新在部分 ROM 上会被忽略，insert 时写入最稳。
+        val directory = if (item.isVideo) VIDEO_DIR else RELATIVE_DIR
+        val collection = if (item.isVideo) MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+            else MediaStore.Images.Media.EXTERNAL_CONTENT_URI
         val taken = parseDate(item.date)
         Log.i(TAG, "insert $name date=${item.date} taken=$taken kind=${currentKind()}")
         val values = ContentValues().apply {
             put(MediaStore.MediaColumns.DISPLAY_NAME, name)
-            put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
-            put(MediaStore.MediaColumns.RELATIVE_PATH, RELATIVE_DIR)
+            put(MediaStore.MediaColumns.MIME_TYPE, item.mediaMime)
+            put(MediaStore.MediaColumns.RELATIVE_PATH, directory)
             put(MediaStore.MediaColumns.IS_PENDING, 1)
             if (taken != null && taken > 0) {
                 put(MediaStore.MediaColumns.DATE_TAKEN, taken)
                 put(MediaStore.MediaColumns.DATE_MODIFIED, taken / 1000)
             }
         }
-        val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+        val uri = resolver.insert(collection, values)
             ?: return WriteResult.Failed("无法在相册里创建文件", retryable = false)
 
         var written = -1L
         var contentLength = -1L
         try {
             resolver.openOutputStream(uri)?.use { out ->
-                written = r.downloadTo(url, out, onProgress) { contentLength = it }
+                val verified = com.sonnyapp.device.ValidatingOutputStream(out, item)
+                written = writePhoto(r, item, url, verified, onProgress) {
+                    contentLength = it
+                    queue.declareLength(task, it)
+                }
+                if (written > 0) verified.verify()
             }
             if (written <= 0) {
                 resolver.delete(uri, null, null)
@@ -353,9 +479,14 @@ class ImportManager(context: Context) {
             // 而「解除 pending -> 更新 datetaken」两步走是稳定的。
             values.clear()
             values.put(MediaStore.MediaColumns.IS_PENDING, 0)
-            resolver.update(uri, values, null, null)
+            currentCoroutineContext().ensureActive()
+            if (!queue.beginPublish(task)) throw CancellationException("已取消")
+            if (resolver.update(uri, values, null, null) == 0) {
+                resolver.delete(uri, null, null)
+                return WriteResult.Failed("相册未能发布照片", retryable = true)
+            }
 
-            val takenMs = taken ?: readDateTaken(uri).takeIf { it > 0 }
+            val takenMs = taken ?: if (item.isVideo) null else readDateTaken(uri).takeIf { it > 0 }
             if (takenMs != null && takenMs > 0) {
                 val times = ContentValues().apply {
                     put(MediaStore.MediaColumns.DATE_TAKEN, takenMs)
@@ -370,17 +501,19 @@ class ImportManager(context: Context) {
                     uri = uri.toString(),
                     displayName = name,
                     kind = TargetKind.MEDIASTORE,
-                    containerLabel = MEDIASTORE_LABEL,
+                    containerLabel = "相册 · $directory",
                 ),
             )
         } catch (e: Exception) {
-            Log.w(TAG, "保存失败: " + e.message)
             try { resolver.delete(uri, null, null) } catch (e2: Exception) { }
+            if (e is CancellationException) throw e
+            Log.w(TAG, "保存失败: " + e.message)
             return WriteResult.Failed("写入相册失败：" + (e.message ?: ""), retryable = true)
         }
     }
 
     private suspend fun downloadToTree(
+        task: ImportTask,
         r: DeviceRepository,
         item: DlnaItem,
         url: String,
@@ -389,17 +522,24 @@ class ImportManager(context: Context) {
     ): WriteResult {
         val resolver = ctx.contentResolver
         val name = saveName(item)
+        var created: Uri? = null
         return try {
             val parentDoc = DocumentsContract.buildDocumentUriUsingTree(
                 tree, DocumentsContract.getTreeDocumentId(tree),
             )
             val finalName = uniqueName(tree, name)
-            val fileUri = DocumentsContract.createDocument(resolver, parentDoc, "image/jpeg", finalName)
+            val fileUri = DocumentsContract.createDocument(resolver, parentDoc, item.mediaMime, finalName)
                 ?: return WriteResult.Failed("目录不可写，请重新授权", retryable = false)
+            created = fileUri
             var written = -1L
             var contentLength = -1L
             resolver.openOutputStream(fileUri, "wt")?.use { out ->
-                written = r.downloadTo(url, out, onProgress) { contentLength = it }
+                val verified = com.sonnyapp.device.ValidatingOutputStream(out, item)
+                written = writePhoto(r, item, url, verified, onProgress) {
+                    contentLength = it
+                    queue.declareLength(task, it)
+                }
+                if (written > 0) verified.verify()
             }
             if (written <= 0) {
                 try { resolver.delete(fileUri, null, null) } catch (e: Exception) { }
@@ -410,6 +550,8 @@ class ImportManager(context: Context) {
                 try { resolver.delete(fileUri, null, null) } catch (e: Exception) { }
                 return WriteResult.Failed("文件不完整（$written / $expected 字节）", retryable = true)
             }
+            currentCoroutineContext().ensureActive()
+            if (!queue.beginPublish(task)) throw CancellationException("已取消")
             WriteResult.Ok(
                 written,
                 ImportTarget(
@@ -419,9 +561,12 @@ class ImportManager(context: Context) {
                     containerLabel = treeLabel(tree),
                 ),
             )
-        } catch (e: SecurityException) {
-            WriteResult.Failed("目录访问权已失效，请重新授权此目录", retryable = false)
         } catch (e: Exception) {
+            created?.let { runCatching { resolver.delete(it, null, null) } }
+            if (e is CancellationException) throw e
+            if (e is SecurityException) {
+                return WriteResult.Failed("目录访问权已失效，请重新授权此目录", retryable = false)
+            }
             Log.w(TAG, "写入 SAF 目录失败: " + e.message)
             WriteResult.Failed("写入自选目录失败：" + (e.message ?: ""), retryable = true)
         }
@@ -537,6 +682,7 @@ class ImportManager(context: Context) {
         private const val DOWNLOADED_INDEX = "downloaded-index.txt"
         private const val IMPORT_HISTORY = "import-history.tsv"
         private const val PREVIEW_SUFFIX = "_预览.jpg"
+        private const val VIDEO_DIR = "Movies/SonnyLink"
         private const val RELATIVE_DIR = "Pictures/SonnyLink"
         private const val MEDIASTORE_LABEL = "相册 · Pictures/SonnyLink"
 
